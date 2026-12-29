@@ -224,22 +224,82 @@ namespace VRCCollab.Editor.Sync
                     var sp = so.FindProperty(dto.path);
                     if (sp != null && sp.propertyType == SerializedPropertyType.ArraySize)
                     {
-                        sp.intValue = Mathf.Max(0, dto.intVal);
-                        anyApplied = true;
+                        int desired = Mathf.Max(0, dto.intVal);
+                        if (sp.intValue != desired)
+                        {
+                            sp.intValue = desired;
+                            anyApplied = true;
+                        }
                     }
                 }
 
-                // Pass 2: apply all value and reference properties
-                for (int i = 0; i < props.Count; i++)
+                // Pass 2: apply value and reference properties
+                if (props.Count <= 24)
                 {
-                    var dto = props[i];
-                    if (dto.valueType == "ArraySize") continue;
-                    var sp = so.FindProperty(dto.path);
-                    if (sp == null) continue;
-
-                    if (WriteSerializedProperty(sp, dto))
+                    // Fast direct lookup for small live Inspector diffs
+                    for (int i = 0; i < props.Count; i++)
                     {
-                        anyApplied = true;
+                        var dto = props[i];
+                        if (dto.valueType == "ArraySize") continue;
+                        var sp = so.FindProperty(dto.path);
+                        if (sp == null) continue;
+
+                        if (!PropertyAlreadyMatches(sp, dto) && WriteSerializedProperty(sp, dto))
+                        {
+                            anyApplied = true;
+                        }
+                    }
+                }
+                else
+                {
+                    // Single O(N) linear iterator pass for large scene snapshots (e.g. ParticleSystem, SMR, PhysBone)
+                    var lookup = new Dictionary<string, PropertyValueDto>(props.Count, StringComparer.Ordinal);
+                    for (int i = 0; i < props.Count; i++)
+                    {
+                        var dto = props[i];
+                        if (dto != null && dto.valueType != "ArraySize" && !string.IsNullOrEmpty(dto.path))
+                            lookup[dto.path] = dto;
+                    }
+
+                    int remaining = lookup.Count;
+                    if (remaining > 0)
+                    {
+                        var iter = so.GetIterator();
+                        bool enterChildren = true;
+                        int safetyLimit = 16384;
+
+                        while (remaining > 0 && iter.Next(enterChildren) && safetyLimit-- > 0)
+                        {
+                            enterChildren = true;
+                            string path = iter.propertyPath;
+                            if (IsIgnoredPath(path))
+                            {
+                                enterChildren = false;
+                                continue;
+                            }
+                            if (iter.propertyType == SerializedPropertyType.String)
+                                enterChildren = false;
+                            if (iter.isArray && iter.propertyType != SerializedPropertyType.String && iter.arraySize > 1024)
+                            {
+                                enterChildren = false;
+                                continue;
+                            }
+
+                            if (lookup.TryGetValue(path, out var dto))
+                            {
+                                remaining--;
+                                if (!PropertyAlreadyMatches(iter, dto) && WriteSerializedProperty(iter, dto))
+                                {
+                                    anyApplied = true;
+                                }
+                                if (iter.propertyType != SerializedPropertyType.Generic)
+                                    enterChildren = false;
+                            }
+                            else if (iter.propertyType != SerializedPropertyType.Generic)
+                            {
+                                enterChildren = false;
+                            }
+                        }
                     }
                 }
 
@@ -256,11 +316,17 @@ namespace VRCCollab.Editor.Sync
             }
         }
 
+        private bool PropertyAlreadyMatches(SerializedProperty sp, PropertyValueDto dto)
+        {
+            return TryReadSerializedProperty(sp, out var current) && current != null && current.ValueEquals(dto);
+        }
+
         private Dictionary<string, PropertyValueDto> CapturePropertyMap(UnityEngine.Object obj)
         {
             var result = new Dictionary<string, PropertyValueDto>(64);
             if (obj == null) return result;
 
+            bool isParticleSystem = obj is ParticleSystem;
             var so = new SerializedObject(obj);
             so.UpdateIfRequiredOrScript();
 
@@ -277,6 +343,19 @@ namespace VRCCollab.Editor.Sync
                 {
                     enterChildren = false;
                     continue;
+                }
+
+                // Skip disabled ParticleSystem sub-modules (saves ~3,500 unused curve/gradient props per ParticleSystem)
+                if (isParticleSystem && iter.depth == 0 && iter.propertyType == SerializedPropertyType.Generic && path.EndsWith("Module", StringComparison.Ordinal))
+                {
+                    var enabledProp = iter.FindPropertyRelative("enabled");
+                    if (enabledProp != null && enabledProp.propertyType == SerializedPropertyType.Boolean && !enabledProp.boolValue)
+                    {
+                        string enPath = enabledProp.propertyPath;
+                        result[enPath] = new PropertyValueDto { path = enPath, valueType = "Bool", boolVal = false };
+                        enterChildren = false;
+                        continue;
+                    }
                 }
 
                 // Avoid recursing into string's char array

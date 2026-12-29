@@ -130,7 +130,7 @@ func (m *Manager) Open() *Session {
 	if m.closed {
 		return nil
 	}
-	s := &Session{manager: m, out: make(chan []p.Envelope, 128), abort: make(chan struct{})}
+	s := &Session{manager: m, out: make(chan []p.Envelope, 2048), abort: make(chan struct{})}
 	m.sessions[s] = struct{}{}
 	return s
 }

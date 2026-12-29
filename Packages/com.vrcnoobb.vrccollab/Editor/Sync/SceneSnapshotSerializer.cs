@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
@@ -87,31 +89,76 @@ namespace VRCCollab.Editor.Sync
             return snapshot;
         }
 
+        private const string GzipPrefix = "gz:";
+
         public List<SnapshotChunkPayload> BuildSnapshotChunks(long currentSeq)
         {
             var snapshot = CaptureCurrentSceneSnapshot();
             string fullJson = JsonUtility.ToJson(snapshot);
+            string wirePayload = CompressToWireString(fullJson, out int rawBytes, out int wireChars);
             string snapId = "snap_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
-            int totalChunks = Mathf.Max(1, (fullJson.Length + ChunkSizeChars - 1) / ChunkSizeChars);
+            int totalChunks = Mathf.Max(1, (wirePayload.Length + ChunkSizeChars - 1) / ChunkSizeChars);
             var chunks = new List<SnapshotChunkPayload>(totalChunks);
 
             for (int idx = 0; idx < totalChunks; idx++)
             {
                 int start = idx * ChunkSizeChars;
-                int len = Mathf.Min(ChunkSizeChars, fullJson.Length - start);
+                int len = Mathf.Min(ChunkSizeChars, wirePayload.Length - start);
                 chunks.Add(new SnapshotChunkPayload
                 {
                     snapshotId = snapId,
                     baseSeq = currentSeq,
                     chunkIndex = idx,
                     totalChunks = totalChunks,
-                    data = fullJson.Substring(start, len)
+                    data = wirePayload.Substring(start, len)
                 });
             }
 
-            _log?.Invoke($"Built scene snapshot: {snapshot.objects.Count} objects, {snapshot.materials.Count} materials ({totalChunks} chunks, {fullJson.Length / 1024} KB).");
+            _log?.Invoke($"Built scene snapshot: {snapshot.objects.Count} objects, {snapshot.materials.Count} materials ({totalChunks} chunks, {wireChars / 1024} KB wire / {rawBytes / 1024} KB raw).");
             return chunks;
+        }
+
+        private static string CompressToWireString(string json, out int rawBytes, out int wireChars)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(json ?? "");
+            rawBytes = utf8.Length;
+            try
+            {
+                using (var ms = new MemoryStream(Mathf.Max(1024, utf8.Length / 10)))
+                {
+                    using (var gz = new GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                    {
+                        gz.Write(utf8, 0, utf8.Length);
+                    }
+                    string b64 = Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+                    if (b64.Length + GzipPrefix.Length < json.Length)
+                    {
+                        string compressed = GzipPrefix + b64;
+                        wireChars = compressed.Length;
+                        return compressed;
+                    }
+                }
+            }
+            catch { }
+
+            wireChars = json != null ? json.Length : 0;
+            return json ?? "";
+        }
+
+        private static string DecompressWireString(string wire)
+        {
+            if (string.IsNullOrEmpty(wire) || !wire.StartsWith(GzipPrefix, StringComparison.Ordinal))
+                return wire;
+
+            byte[] compressed = Convert.FromBase64String(wire.Substring(GzipPrefix.Length));
+            using (var input = new MemoryStream(compressed))
+            using (var gz = new GZipStream(input, CompressionMode.Decompress))
+            using (var output = new MemoryStream(compressed.Length * 8))
+            {
+                gz.CopyTo(output);
+                return Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
+            }
         }
 
         private void CollectSubtree(GameObject go, List<GoCreatePayload> list, HashSet<Material> mats)
@@ -180,7 +227,8 @@ namespace VRCCollab.Editor.Sync
 
             try
             {
-                completeSnapshot = JsonUtility.FromJson<SceneSnapshotPayload>(sb.ToString());
+                string json = DecompressWireString(sb.ToString());
+                completeSnapshot = JsonUtility.FromJson<SceneSnapshotPayload>(json);
                 return completeSnapshot != null;
             }
             catch (Exception ex)
@@ -246,10 +294,13 @@ namespace VRCCollab.Editor.Sync
                             if (comp != null)
                             {
                                 _propertySync.ApplyPropertiesToObject(comp, cSnap.properties);
-                                _propertySync.RefreshBaseline(comp);
                             }
                         }
                     }
+
+                    // Rebuild baseline lazily for current selection instead of caching every component in huge avatars
+                    _propertySync.ClearCache();
+                    _propertySync.PrimeSelectionCache();
                 }
 
                 // Pass 3: Apply live materials (lilToon / Poiyomi / Standard)

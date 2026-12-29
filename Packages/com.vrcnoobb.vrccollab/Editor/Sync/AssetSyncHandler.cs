@@ -57,7 +57,7 @@ namespace VRCCollab.Editor.Sync
     public sealed class AssetSyncHandler : IDisposable
     {
         private const int ManifestEntriesPerChunk = 120;
-        private const int MaxConcurrentTransfers = 4;
+        private const int MaxConcurrentTransfers = 6;
 
         private struct CachedHash
         {
@@ -514,6 +514,7 @@ namespace VRCCollab.Editor.Sync
             var failed = new ConcurrentBag<string>();
             int doneCount = 0;
             long doneBytes = 0;
+            long lastUiTicks = 0;
 
             using (var sem = new SemaphoreSlim(MaxConcurrentTransfers))
             {
@@ -539,8 +540,14 @@ namespace VRCCollab.Editor.Sync
 
                             int d = Interlocked.Increment(ref doneCount);
                             long b = Interlocked.Add(ref doneBytes, item.size);
-                            _mainThreadQueue.Enqueue(() =>
-                                UpdateProgress(true, "Uploading", $"Uploaded {d}/{items.Count} ({FormatBytes(b)} / {FormatBytes(totalBytes)})", d, items.Count, b, totalBytes));
+                            long nowTicks = DateTime.UtcNow.Ticks;
+                            long prevTicks = Interlocked.Read(ref lastUiTicks);
+                            if (d == items.Count || (nowTicks - prevTicks) >= TimeSpan.TicksPerMillisecond * 100)
+                            {
+                                Interlocked.Exchange(ref lastUiTicks, nowTicks);
+                                _mainThreadQueue.Enqueue(() =>
+                                    UpdateProgress(true, "Uploading", $"Uploaded {d}/{items.Count} ({FormatBytes(b)} / {FormatBytes(totalBytes)})", d, items.Count, b, totalBytes));
+                            }
                         }
                         finally
                         {
@@ -624,6 +631,7 @@ namespace VRCCollab.Editor.Sync
             int doneCount = 0;
             long doneBytes = 0;
             int successCount = 0;
+            long lastUiTicks = 0;
 
             // Phase 1: write .meta files first so Unity ALWAYS adopts exact Host GUIDs on import!
             var metas = items.FindAll(x => x.isMeta);
@@ -655,8 +663,14 @@ namespace VRCCollab.Editor.Sync
 
                                 int d = Interlocked.Increment(ref doneCount);
                                 long b = Interlocked.Add(ref doneBytes, item.size);
-                                _mainThreadQueue.Enqueue(() =>
-                                    UpdateProgress(true, "Downloading", $"Downloaded {d}/{items.Count} ({FormatBytes(b)} / {FormatBytes(totalBytes)})", d, items.Count, b, totalBytes));
+                                long nowTicks = DateTime.UtcNow.Ticks;
+                                long prevTicks = Interlocked.Read(ref lastUiTicks);
+                                if (d == items.Count || (nowTicks - prevTicks) >= TimeSpan.TicksPerMillisecond * 100)
+                                {
+                                    Interlocked.Exchange(ref lastUiTicks, nowTicks);
+                                    _mainThreadQueue.Enqueue(() =>
+                                        UpdateProgress(true, "Downloading", $"Downloaded {d}/{items.Count} ({FormatBytes(b)} / {FormatBytes(totalBytes)})", d, items.Count, b, totalBytes));
+                                }
                             }
                             finally
                             {

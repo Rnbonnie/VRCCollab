@@ -62,6 +62,8 @@ namespace VRCCollab.Editor.Network
             }
         }
 
+        private const int MaxTransferAttempts = 3;
+
         public async Task<(bool ok, long size, string error)> UploadFileAsync(
             string httpBaseUrl,
             string roomId,
@@ -74,35 +76,53 @@ namespace VRCCollab.Editor.Network
             if (!File.Exists(localFilePath))
                 return (false, 0, $"File not found: {localFilePath}");
 
-            try
+            string lastError = "";
+            for (int attempt = 1; attempt <= MaxTransferAttempts; attempt++)
             {
-                // Deduplicate against room store before uploading
-                if (await BlobExistsAsync(httpBaseUrl, roomId, peerId, resumeToken, sha256, ct).ConfigureAwait(false))
+                ct.ThrowIfCancellationRequested();
+                try
                 {
-                    return (true, new FileInfo(localFilePath).Length, "");
-                }
-
-                using (var fs = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, useAsync: true))
-                using (var req = new HttpRequestMessage(HttpMethod.Put, BuildBlobUrl(httpBaseUrl, roomId, sha256)))
-                {
-                    AttachAuth(req, peerId, resumeToken);
-                    req.Content = new StreamContent(fs, 64 * 1024);
-                    req.Content.Headers.ContentLength = fs.Length;
-
-                    using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                    // Deduplicate against room store before uploading
+                    if (await BlobExistsAsync(httpBaseUrl, roomId, peerId, resumeToken, sha256, ct).ConfigureAwait(false))
                     {
-                        if (resp.IsSuccessStatusCode)
-                            return (true, fs.Length, "");
+                        return (true, new FileInfo(localFilePath).Length, "");
+                    }
 
-                        string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        return (false, 0, $"HTTP {(int)resp.StatusCode}: {body}");
+                    using (var fs = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, useAsync: true))
+                    using (var req = new HttpRequestMessage(HttpMethod.Put, BuildBlobUrl(httpBaseUrl, roomId, sha256)))
+                    {
+                        AttachAuth(req, peerId, resumeToken);
+                        req.Content = new StreamContent(fs, 64 * 1024);
+                        req.Content.Headers.ContentLength = fs.Length;
+
+                        using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                        {
+                            if (resp.IsSuccessStatusCode)
+                                return (true, fs.Length, "");
+
+                            string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            lastError = $"HTTP {(int)resp.StatusCode}: {body}";
+                            // Don't retry client errors (4xx except 408/429)
+                            int code = (int)resp.StatusCode;
+                            if (code >= 400 && code < 500 && code != 408 && code != 429)
+                                return (false, 0, lastError);
+                        }
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                }
+
+                if (attempt < MaxTransferAttempts)
+                    await Task.Delay(350 * attempt, ct).ConfigureAwait(false);
             }
-            catch (Exception ex)
-            {
-                return (false, 0, ex.Message);
-            }
+
+            return (false, 0, lastError);
         }
 
         public async Task<(bool ok, long size, string error)> DownloadFileAsync(
@@ -118,58 +138,79 @@ namespace VRCCollab.Editor.Network
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
 
-            string tempPath = destFilePath + ".vrccollab." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-            try
+            string lastError = "";
+            for (int attempt = 1; attempt <= MaxTransferAttempts; attempt++)
             {
-                using (var req = new HttpRequestMessage(HttpMethod.Get, BuildBlobUrl(httpBaseUrl, roomId, expectedSha256)))
+                ct.ThrowIfCancellationRequested();
+                string tempPath = destFilePath + ".vrccollab." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+                try
                 {
-                    AttachAuth(req, peerId, resumeToken);
-                    using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, BuildBlobUrl(httpBaseUrl, roomId, expectedSha256)))
                     {
-                        if (!resp.IsSuccessStatusCode)
+                        AttachAuth(req, peerId, resumeToken);
+                        using (var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                         {
-                            string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                            return (false, 0, $"HTTP {(int)resp.StatusCode}: {body}");
-                        }
-
-                        long totalBytes = 0;
-                        string computedHash;
-                        using (var sha = SHA256.Create())
-                        using (var netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                        using (var outStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, useAsync: true))
-                        {
-                            byte[] buf = new byte[64 * 1024];
-                            int read;
-                            while ((read = await netStream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
+                            if (!resp.IsSuccessStatusCode)
                             {
-                                await outStream.WriteAsync(buf, 0, read, ct).ConfigureAwait(false);
-                                sha.TransformBlock(buf, 0, read, null, 0);
-                                totalBytes += read;
+                                string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                lastError = $"HTTP {(int)resp.StatusCode}: {body}";
+                                int code = (int)resp.StatusCode;
+                                if (code >= 400 && code < 500 && code != 408 && code != 429)
+                                    return (false, 0, lastError);
+                                goto Retry;
                             }
-                            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-                            computedHash = BytesToHex(sha.Hash);
+
+                            long totalBytes = 0;
+                            string computedHash;
+                            using (var sha = SHA256.Create())
+                            using (var netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                            using (var outStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, useAsync: true))
+                            {
+                                byte[] buf = new byte[64 * 1024];
+                                int read;
+                                while ((read = await netStream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
+                                {
+                                    await outStream.WriteAsync(buf, 0, read, ct).ConfigureAwait(false);
+                                    sha.TransformBlock(buf, 0, read, null, 0);
+                                    totalBytes += read;
+                                }
+                                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                                computedHash = BytesToHex(sha.Hash);
+                            }
+
+                            if (!string.Equals(computedHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                            {
+                                TryDeleteQuiet(tempPath);
+                                lastError = $"SHA-256 mismatch (expected {expectedSha256}, got {computedHash})";
+                                goto Retry;
+                            }
+
+                            // Atomic replace
+                            if (File.Exists(destFilePath))
+                                File.Delete(destFilePath);
+                            File.Move(tempPath, destFilePath);
+
+                            return (true, totalBytes, "");
                         }
-
-                        if (!string.Equals(computedHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                        {
-                            TryDeleteQuiet(tempPath);
-                            return (false, 0, $"SHA-256 mismatch (expected {expectedSha256}, got {computedHash})");
-                        }
-
-                        // Atomic replace
-                        if (File.Exists(destFilePath))
-                            File.Delete(destFilePath);
-                        File.Move(tempPath, destFilePath);
-
-                        return (true, totalBytes, "");
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    TryDeleteQuiet(tempPath);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    TryDeleteQuiet(tempPath);
+                    lastError = ex.Message;
+                }
+
+            Retry:
+                if (attempt < MaxTransferAttempts)
+                    await Task.Delay(350 * attempt, ct).ConfigureAwait(false);
             }
-            catch (Exception ex)
-            {
-                TryDeleteQuiet(tempPath);
-                return (false, 0, ex.Message);
-            }
+
+            return (false, 0, lastError);
         }
 
         public static string ComputeFileSha256(string filePath)
