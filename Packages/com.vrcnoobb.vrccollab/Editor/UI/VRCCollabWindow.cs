@@ -1,6 +1,7 @@
 using UnityEditor;
 using UnityEngine;
 using VRCCollab.Editor.Core;
+using VRCCollab.Editor.Sync;
 
 namespace VRCCollab.Editor.UI
 {
@@ -9,6 +10,7 @@ namespace VRCCollab.Editor.UI
         private string _joinCodeInput = "";
         private Vector2 _scrollPos;
         private Vector2 _logScrollPos;
+        private bool _showAssetSync = true;
         private bool _showSyncOptions = true;
         private bool _showActivityLog = true;
 
@@ -17,7 +19,7 @@ namespace VRCCollab.Editor.UI
         public static void OpenWindow()
         {
             var win = GetWindow<VRCCollabWindow>("VRCCollab");
-            win.minSize = new Vector2(340f, 460f);
+            win.minSize = new Vector2(360f, 520f);
             win.Show();
         }
 
@@ -55,7 +57,10 @@ namespace VRCCollab.Editor.UI
             {
                 DrawActiveRoomPanel(session);
                 EditorGUILayout.Space(6);
+                DrawVpmCompatibilityPanel(session);
                 DrawPeersPanel(session);
+                EditorGUILayout.Space(6);
+                DrawAssetSyncPanel(session);
             }
 
             if (!string.IsNullOrEmpty(session.LastError))
@@ -129,9 +134,12 @@ namespace VRCCollab.Editor.UI
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             GUILayout.Label("Profile & Relay Server", EditorStyles.boldLabel);
 
+            float prevLabelWidth = EditorGUIUtility.labelWidth;
+            EditorGUIUtility.labelWidth = 96f;
             CollabSettings.ServerUrl = EditorGUILayout.TextField("Relay URL", CollabSettings.ServerUrl);
             CollabSettings.DisplayName = EditorGUILayout.TextField("Display Name", CollabSettings.DisplayName);
             CollabSettings.PeerColor = EditorGUILayout.ColorField("User Color", CollabSettings.PeerColor);
+            EditorGUIUtility.labelWidth = prevLabelWidth;
 
             EditorGUILayout.Space(8);
 
@@ -142,8 +150,9 @@ namespace VRCCollab.Editor.UI
 
             EditorGUILayout.Space(6);
             EditorGUILayout.BeginHorizontal();
-            _joinCodeInput = EditorGUILayout.TextField("Room Code", _joinCodeInput);
-            if (GUILayout.Button("Join Room", GUILayout.Width(100), GUILayout.Height(20)))
+            GUILayout.Label("Room Code", GUILayout.Width(76));
+            _joinCodeInput = EditorGUILayout.TextField(_joinCodeInput);
+            if (GUILayout.Button("Join Room", GUILayout.Width(92), GUILayout.Height(20)))
             {
                 session.JoinRoom(_joinCodeInput);
             }
@@ -155,42 +164,85 @@ namespace VRCCollab.Editor.UI
         private static void DrawActiveRoomPanel(CollabSession session)
         {
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            // Row 1: Room Code + Copy + Disconnect (never clips on narrow windows)
             EditorGUILayout.BeginHorizontal();
-            GUILayout.Label("Room Code:", EditorStyles.boldLabel, GUILayout.Width(82));
+            GUILayout.Label("Room:", EditorStyles.boldLabel, GUILayout.Width(46));
             EditorGUILayout.SelectableLabel(session.RoomId, EditorStyles.textField, GUILayout.Height(20));
 
-            if (GUILayout.Button("Copy", GUILayout.Width(56)))
+            if (GUILayout.Button("Copy", GUILayout.Width(50), GUILayout.Height(20)))
             {
                 EditorGUIUtility.systemCopyBuffer = session.RoomId;
-            }
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.Space(4);
-            EditorGUILayout.BeginHorizontal();
-
-            if (GUILayout.Button("Sync Selected Material"))
-            {
-                session.ForceSyncSelectedMaterials();
-            }
-
-            if (!session.IsHost)
-            {
-                if (GUILayout.Button("Resync Snapshot"))
-                {
-                    session.RequestSnapshotFromHost();
-                }
             }
 
             var prevBg = GUI.backgroundColor;
             GUI.backgroundColor = new Color(0.95f, 0.42f, 0.42f);
-            if (GUILayout.Button("Disconnect", GUILayout.Width(90)))
+            if (GUILayout.Button("Leave", GUILayout.Width(56), GUILayout.Height(20)))
             {
                 session.Disconnect(sendLeave: true);
             }
             GUI.backgroundColor = prevBg;
-
             EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.Space(4);
+
+            // Row 2: Quick Sync Actions
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("Sync Selected Material", GUILayout.Height(22)))
+            {
+                session.ForceSyncSelectedMaterials();
+            }
+
+            if (session.IsHost)
+            {
+                if (GUILayout.Button("Push Scoped Assets", GUILayout.Height(22)))
+                {
+                    session.PushScopedAssetsNow();
+                }
+            }
+            else
+            {
+                if (GUILayout.Button("Resync Snapshot", GUILayout.Height(22)))
+                {
+                    session.RequestSnapshotFromHost();
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
             EditorGUILayout.EndVertical();
+        }
+
+        private static void DrawVpmCompatibilityPanel(CollabSession session)
+        {
+            var checker = session.VpmChecker;
+            if (checker == null || !checker.HasCheckedRemote) return;
+
+            if (checker.Issues.Count == 0)
+            {
+                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                var prev = GUI.contentColor;
+                GUI.contentColor = new Color(0.35f, 0.85f, 0.45f);
+                GUILayout.Label("✓ VPM packages & shaders (lilToon / Poiyomi) match peers.", EditorStyles.miniBoldLabel);
+                GUI.contentColor = prev;
+                EditorGUILayout.EndVertical();
+                EditorGUILayout.Space(6);
+                return;
+            }
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            GUILayout.Label($"VPM & Shader Compatibility ({checker.Issues.Count})", EditorStyles.boldLabel);
+            for (int i = 0; i < checker.Issues.Count && i < 8; i++)
+            {
+                var issue = checker.Issues[i];
+                var msgType = issue.Severity == VpmIssueSeverity.Error ? MessageType.Error : MessageType.Warning;
+                EditorGUILayout.HelpBox($"{issue.Title}\n{issue.Detail}", msgType);
+            }
+            if (checker.Issues.Count > 8)
+            {
+                EditorGUILayout.LabelField($"... and {checker.Issues.Count - 8} more issue(s).", EditorStyles.miniLabel);
+            }
+            EditorGUILayout.EndVertical();
+            EditorGUILayout.Space(6);
         }
 
         private static void DrawPeersPanel(CollabSession session)
@@ -211,15 +263,13 @@ namespace VRCCollab.Editor.UI
                 string selfTag = peer.peerId == session.PeerId ? " (You)" : "";
                 string roleTag = peer.role == "host" ? " [Host]" : "";
                 string offlineTag = peer.online ? "" : " (Reconnecting)";
-                GUILayout.Label($"{peer.displayName}{selfTag}{roleTag}{offlineTag}");
-
-                GUILayout.FlexibleSpace();
+                GUILayout.Label($"{peer.displayName}{selfTag}{roleTag}{offlineTag}", GUILayout.ExpandWidth(true));
 
                 if (peer.peerId != session.PeerId &&
                     session.Presence.RemotePeers.TryGetValue(peer.peerId, out var pres) &&
                     pres.HasCamera)
                 {
-                    if (GUILayout.Button("View", EditorStyles.miniButton, GUILayout.Width(44)))
+                    if (GUILayout.Button("View", EditorStyles.miniButton, GUILayout.Width(46)))
                     {
                         session.FocusOnPeerCamera(peer.peerId);
                     }
@@ -231,28 +281,85 @@ namespace VRCCollab.Editor.UI
             EditorGUILayout.EndVertical();
         }
 
+        private void DrawAssetSyncPanel(CollabSession session)
+        {
+            _showAssetSync = EditorGUILayout.Foldout(_showAssetSync, "Asset Sync (SHA-256 + .meta GUIDs)", true, EditorStyles.foldoutHeader);
+            if (!_showAssetSync) return;
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            var assetSync = session.AssetSync;
+
+            if (session.IsHost)
+            {
+                float prevLabel = EditorGUIUtility.labelWidth;
+                EditorGUIUtility.labelWidth = 96f;
+                assetSync.ScopeMode = (AssetSyncScopeMode)EditorGUILayout.EnumPopup("Sync Scope", assetSync.ScopeMode);
+                if (assetSync.ScopeMode == AssetSyncScopeMode.SelectedAvatarRoot)
+                {
+                    assetSync.ScopedAvatarRoot = (GameObject)EditorGUILayout.ObjectField("Avatar Root", assetSync.ScopedAvatarRoot, typeof(GameObject), true);
+                    if (assetSync.ScopedAvatarRoot == null)
+                    {
+                        EditorGUILayout.HelpBox("Assign an Avatar Root GameObject (or switch scope to Active Scene).", MessageType.Info);
+                    }
+                }
+                EditorGUIUtility.labelWidth = prevLabel;
+
+                CollabSettings.AutoSyncAssetsOnJoin = EditorGUILayout.ToggleLeft("Auto-sync scoped assets when a Guest joins", CollabSettings.AutoSyncAssetsOnJoin);
+
+                if (assetSync.LastScannedAssetCount > 0)
+                {
+                    EditorGUILayout.LabelField(
+                        $"Last scan: {assetSync.LastScannedAssetCount} safe asset(s) ({assetSync.LastBlockedAssetCount} blocked/ignored)",
+                        EditorStyles.miniLabel);
+                }
+            }
+
+            CollabSettings.LiveAssetFileSync = EditorGUILayout.ToggleLeft("Live file sync (textures, FBX, anims, prefabs)", CollabSettings.LiveAssetFileSync);
+
+            var prog = assetSync.Progress;
+            if (prog.IsActive)
+            {
+                EditorGUILayout.Space(4);
+                var rect = EditorGUILayout.GetControlRect(false, 20f);
+                EditorGUI.ProgressBar(rect, prog.Fraction, string.IsNullOrEmpty(prog.Label) ? prog.Direction : prog.Label);
+            }
+
+            EditorGUILayout.LabelField("Security: .cs / .dll / .exe / .asmdef are strictly blocked.", EditorStyles.miniLabel);
+            EditorGUILayout.EndVertical();
+        }
+
         private void DrawSyncOptions(CollabSession session)
         {
             _showSyncOptions = EditorGUILayout.Foldout(_showSyncOptions, "Sync Settings (VRChat / lilToon / Poiyomi)", true, EditorStyles.foldoutHeader);
             if (!_showSyncOptions) return;
 
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            CollabSettings.SyncHierarchy = EditorGUILayout.Toggle("Sync Hierarchy & Components", CollabSettings.SyncHierarchy);
-            CollabSettings.SyncTransforms = EditorGUILayout.Toggle("Sync Transforms (Smooth)", CollabSettings.SyncTransforms);
-            CollabSettings.SyncProperties = EditorGUILayout.Toggle("Sync Inspector Properties", CollabSettings.SyncProperties);
-            CollabSettings.SyncMaterials = EditorGUILayout.Toggle("Sync Materials (lilToon / Poiyomi)", CollabSettings.SyncMaterials);
+
+            // ToggleLeft prevents any label truncation regardless of window width!
+            CollabSettings.SyncHierarchy = EditorGUILayout.ToggleLeft("Sync Hierarchy & Components", CollabSettings.SyncHierarchy);
+            CollabSettings.SyncTransforms = EditorGUILayout.ToggleLeft("Sync Transforms (Smooth)", CollabSettings.SyncTransforms);
+            CollabSettings.SyncProperties = EditorGUILayout.ToggleLeft("Sync Inspector Properties (PhysBones / BlendShapes / MA)", CollabSettings.SyncProperties);
+            CollabSettings.SyncMaterials = EditorGUILayout.ToggleLeft("Sync Materials (lilToon / Poiyomi live)", CollabSettings.SyncMaterials);
+
             using (new EditorGUI.DisabledScope(!CollabSettings.SyncMaterials))
             {
-                CollabSettings.AutoSaveMaterials = EditorGUILayout.Toggle("  Auto-Save Remote Materials", CollabSettings.AutoSaveMaterials);
+                EditorGUI.indentLevel++;
+                CollabSettings.AutoSaveMaterials = EditorGUILayout.ToggleLeft("Auto-Save Remote Materials (debounced)", CollabSettings.AutoSaveMaterials);
+                EditorGUI.indentLevel--;
             }
-            CollabSettings.ShowSceneGizmos = EditorGUILayout.Toggle("Show Peer Cameras & Selection", CollabSettings.ShowSceneGizmos);
-            CollabSettings.ShowHierarchyBadges = EditorGUILayout.Toggle("Show Hierarchy Selection Pills", CollabSettings.ShowHierarchyBadges);
-            CollabSettings.AutoReconnectOnDomainReload = EditorGUILayout.Toggle("Auto-Resume on Domain Reload", CollabSettings.AutoReconnectOnDomainReload);
 
+            CollabSettings.ShowSceneGizmos = EditorGUILayout.ToggleLeft("Show Peer Cameras & Selection Gizmos", CollabSettings.ShowSceneGizmos);
+            CollabSettings.ShowHierarchyBadges = EditorGUILayout.ToggleLeft("Show Hierarchy Selection Pills", CollabSettings.ShowHierarchyBadges);
+            CollabSettings.AutoReconnectOnDomainReload = EditorGUILayout.ToggleLeft("Auto-Resume on Domain Reload", CollabSettings.AutoReconnectOnDomainReload);
+
+            EditorGUILayout.Space(4);
+            float prevLabel = EditorGUIUtility.labelWidth;
+            EditorGUIUtility.labelWidth = 135f;
             CollabSettings.TransformSendRateHz = EditorGUILayout.Slider("Transform Rate (Hz)", CollabSettings.TransformSendRateHz, 5f, 60f);
-            CollabSettings.MaterialPollRateHz = EditorGUILayout.Slider("Material Poll Rate (Hz)", CollabSettings.MaterialPollRateHz, 2f, 30f);
-
+            CollabSettings.MaterialPollRateHz = EditorGUILayout.Slider("Material Poll (Hz)", CollabSettings.MaterialPollRateHz, 2f, 30f);
             EditorGUILayout.LabelField("Tracked Scene NetIds", session.Registry.Count.ToString(), EditorStyles.miniLabel);
+            EditorGUIUtility.labelWidth = prevLabel;
+
             EditorGUILayout.EndVertical();
         }
 

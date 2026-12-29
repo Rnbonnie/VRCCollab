@@ -14,7 +14,8 @@ func TestClassification(t *testing.T) {
 		{IsControl, []string{"create_room", "join_room", "resume_session", "leave_room", "ping", "room_created", "room_joined", "session_resumed", "peer_joined", "peer_left", "host_status", "op_ack", "pong", "error"}},
 		{IsPresence, []string{"presence_update", "soft_lock"}},
 		{IsSnapshot, []string{"snapshot_request", "snapshot_chunk"}},
-		{IsMutation, []string{"go_create", "go_destroy", "go_reparent", "go_meta", "transform_update", "component_add", "component_remove", "property_patch", "material_patch"}},
+		{IsRoutedSync, []string{"vpm_manifest", "asset_manifest", "asset_need", "asset_available"}},
+		{IsMutation, []string{"go_create", "go_destroy", "go_reparent", "go_meta", "transform_update", "component_add", "component_remove", "property_patch", "material_patch", "asset_updated", "asset_deleted"}},
 	}
 	for i, group := range groups {
 		if group.matches("unknown") {
@@ -46,5 +47,27 @@ func TestControlWireFormat(t *testing.T) {
 	if json.Unmarshal(wire, &actual) != nil || json.Unmarshal([]byte(want), &expected) != nil ||
 		!reflect.DeepEqual(actual, expected) {
 		t.Fatalf("unexpected wire format: %s", wire)
+	}
+}
+
+func TestStage2WireFormat(t *testing.T) {
+	const entry = `{"path":"Assets/A","guid":"g","sha256":"abc","size":4294967296,"metaSha256":"def","metaSize":32}`
+	for _, tc := range []struct{ kind, data string }{
+		{"vpm_manifest", `{"peerId":"p_1","unityVersion":"2022","packages":[{"name":"pkg","version":"1"}],"detectedShaders":["shader"]}`},
+		{"asset_manifest", `{"manifestId":"mf","scopeLabel":"scene","chunkIndex":0,"totalChunks":1,"entries":[` + entry + `]}`},
+		{"asset_need", `{"manifestId":"mf","requesterPeerId":"p_2","hashes":["abc"]}`},
+		{"asset_available", `{"manifestId":"mf","uploadedHashes":["abc"],"failedHashes":[],"done":false}`},
+		{"asset_updated", `{"entry":` + entry + `}`},
+		{"asset_deleted", `{"path":"Assets/A","guid":"g"}`},
+	} {
+		wire, err := json.Marshal(Envelope{V: Version, Type: tc.kind, RoomID: "room", Payload: tc.data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, dto, ok := DecodeClient(wire)
+		got, err := json.Marshal(dto)
+		if !ok || err != nil || string(got) != tc.data {
+			t.Errorf("%s DTO round trip: got %s, err %v, want %s", tc.kind, got, err, tc.data)
+		}
 	}
 }

@@ -87,6 +87,18 @@ namespace VRCCollab.Editor.Core
             set => EditorPrefs.SetBool(PrefPrefix + "AutoSaveMaterials", value);
         }
 
+        public static bool AutoSyncAssetsOnJoin
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "AutoSyncAssetsOnJoin", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "AutoSyncAssetsOnJoin", value);
+        }
+
+        public static bool LiveAssetFileSync
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "LiveAssetFileSync", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "LiveAssetFileSync", value);
+        }
+
         public static bool ShowSceneGizmos
         {
             get => EditorPrefs.GetBool(PrefPrefix + "ShowSceneGizmos", true);

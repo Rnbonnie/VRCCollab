@@ -48,6 +48,8 @@ namespace VRCCollab.Editor.Core
         private readonly PresenceTracker _presenceTracker;
         private readonly ScenePresenceOverlay _sceneOverlay;
         private readonly HierarchyPresenceGui _hierarchyGui;
+        private readonly VpmCompatibilityChecker _vpmChecker;
+        private readonly AssetSyncHandler _assetSync;
 
         private readonly Dictionary<string, PeerInfo> _peers = new Dictionary<string, PeerInfo>();
         private readonly Queue<Envelope> _pendingOpsDuringSnapshot = new Queue<Envelope>();
@@ -76,6 +78,8 @@ namespace VRCCollab.Editor.Core
         public IReadOnlyList<string> ActivityLog => _activityLog;
         public PresenceTracker Presence => _presenceTracker;
         public NetIdRegistry Registry => _registry;
+        public VpmCompatibilityChecker VpmChecker => _vpmChecker;
+        public AssetSyncHandler AssetSync => _assetSync;
 
         public event Action OnStateChanged;
 
@@ -97,6 +101,17 @@ namespace VRCCollab.Editor.Core
             _presenceTracker = new PresenceTracker(_registry, SendPresence);
             _sceneOverlay = new ScenePresenceOverlay(_presenceTracker, _registry);
             _hierarchyGui = new HierarchyPresenceGui(_presenceTracker);
+            _vpmChecker = new VpmCompatibilityChecker();
+            _assetSync = new AssetSyncHandler(
+                SendRouted,
+                SendMutation,
+                AddLog,
+                onAssetsImported: () =>
+                {
+                    if (IsConnected && !IsHost)
+                        RequestSnapshotFromHost();
+                },
+                onProgressChanged: NotifyChanged);
 
             _ws.OnConnected += HandleWsConnected;
             _ws.OnDisconnected += HandleWsDisconnected;
@@ -197,11 +212,32 @@ namespace VRCCollab.Editor.Core
             _propertySync.ClearCache();
             _materialSync.ClearCache();
             _hierarchySync.ClearCache();
+            _vpmChecker.Clear();
+            _assetSync.Reset();
 
             CollabSettings.ClearSession();
             SceneView.RepaintAll();
             EditorApplication.RepaintHierarchyWindow();
             NotifyChanged();
+        }
+
+        public void PushScopedAssetsNow()
+        {
+            if (!IsConnected || !IsHost) return;
+            _assetSync.SendScopedAssetManifest("");
+        }
+
+        public void OnLocalAssetsPostprocessed(string[] importedAssets, string[] deletedAssets)
+        {
+            if (!IsConnected || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
+                return;
+            _assetSync.OnLocalAssetsPostprocessed(
+                importedAssets,
+                deletedAssets,
+                ActiveServerUrl(),
+                RoomId,
+                PeerId,
+                CollabSettings.SessionResumeToken);
         }
 
         public void RequestSnapshotFromHost()
@@ -276,8 +312,7 @@ namespace VRCCollab.Editor.Core
             _pendingAction = PendingAction.ResumeSession;
             Status = SessionStatus.Reconnecting;
             AddLog($"Resuming room {RoomId} after Domain Reload (restored {restored} NetIds, seq={LastSeq})...");
-            string url = !string.IsNullOrEmpty(CollabSettings.SessionServerUrl) ? CollabSettings.SessionServerUrl : CollabSettings.ServerUrl;
-            _ws.Connect(url);
+            _ws.Connect(ActiveServerUrl());
             NotifyChanged();
         }
 
@@ -290,12 +325,14 @@ namespace VRCCollab.Editor.Core
                 _registry.SaveToSessionState();
             }
             // Close socket cleanly without sending leave_room so relay triggers the 60s Domain Reload grace period!
+            _assetSync.Dispose();
             _ws.Dispose();
         }
 
         private void OnEditorQuitting()
         {
             Disconnect(sendLeave: true);
+            _assetSync.Dispose();
             _ws.Dispose();
         }
 
@@ -343,6 +380,7 @@ namespace VRCCollab.Editor.Core
         private void OnEditorUpdate()
         {
             _ws.PumpMainThread();
+            _assetSync.PumpMainThread();
 
             double now = EditorApplication.timeSinceStartup;
 
@@ -482,6 +520,16 @@ namespace VRCCollab.Editor.Core
                         {
                             AddLog($"Warning: {pj.peer.displayName} uses Unity {pj.peer.unityVersion} (local: {Application.unityVersion}).");
                         }
+
+                        // Send our VPM manifest to the newcomer
+                        SendLocalVpmManifest(pj.peer.peerId);
+
+                        // Host auto-syncs scoped avatar/scene assets to joining guests
+                        if (IsHost && CollabSettings.AutoSyncAssetsOnJoin && pj.peer.peerId != PeerId)
+                        {
+                            _assetSync.SendScopedAssetManifest(pj.peer.peerId);
+                        }
+
                         NotifyChanged();
                     }
                     break;
@@ -495,6 +543,7 @@ namespace VRCCollab.Editor.Core
                         string name = _peers.TryGetValue(pl.peerId, out var info) ? info.displayName : pl.peerId;
                         _peers.Remove(pl.peerId);
                         _presenceTracker.RemovePeer(pl.peerId);
+                        _vpmChecker.RemovePeer(pl.peerId);
                         AddLog($"{name} left ({pl.reason}).");
                         NotifyChanged();
                     }
@@ -557,6 +606,44 @@ namespace VRCCollab.Editor.Core
                     break;
                 }
 
+                case MessageTypes.VpmManifest:
+                {
+                    var vm = JsonUtility.FromJson<VpmManifestPayload>(env.payload);
+                    string peerName = _peers.TryGetValue(env.senderId, out var info) ? info.displayName : env.senderId;
+                    _vpmChecker.OnRemoteManifest(vm, env.senderId, peerName, env.senderId == HostPeerId);
+                    if (_vpmChecker.Issues.Count > 0)
+                    {
+                        AddLog($"[VPM] Detected {_vpmChecker.Issues.Count} package/shader compatibility notice(s) with {peerName}.");
+                    }
+                    else
+                    {
+                        AddLog($"[VPM] Packages & shaders match {peerName}.");
+                    }
+                    NotifyChanged();
+                    break;
+                }
+
+                case MessageTypes.AssetManifest:
+                {
+                    var am = JsonUtility.FromJson<AssetManifestPayload>(env.payload);
+                    _assetSync.OnRemoteAssetManifest(am, env.senderId, PeerId);
+                    break;
+                }
+
+                case MessageTypes.AssetNeed:
+                {
+                    var need = JsonUtility.FromJson<AssetNeedPayload>(env.payload);
+                    _assetSync.OnRemoteAssetNeed(need, env.senderId, ActiveServerUrl(), RoomId, PeerId, CollabSettings.SessionResumeToken);
+                    break;
+                }
+
+                case MessageTypes.AssetAvailable:
+                {
+                    var avail = JsonUtility.FromJson<AssetAvailablePayload>(env.payload);
+                    _assetSync.OnRemoteAssetAvailable(avail, ActiveServerUrl(), RoomId, PeerId, CollabSettings.SessionResumeToken);
+                    break;
+                }
+
                 case MessageTypes.SnapshotRequest:
                     if (IsHost)
                     {
@@ -580,6 +667,8 @@ namespace VRCCollab.Editor.Core
                 case MessageTypes.ComponentRemove:
                 case MessageTypes.PropertyPatch:
                 case MessageTypes.MaterialPatch:
+                case MessageTypes.AssetUpdated:
+                case MessageTypes.AssetDeleted:
                     HandleIncomingMutation(env);
                     break;
             }
@@ -599,6 +688,7 @@ namespace VRCCollab.Editor.Core
 
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
+            _vpmChecker.CollectLocalManifest(PeerId);
             AddLog($"Hosted room {RoomId} as {CollabSettings.DisplayName}.");
             NotifyChanged();
         }
@@ -617,6 +707,7 @@ namespace VRCCollab.Editor.Core
 
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
+            SendLocalVpmManifest("");
             AddLog($"Joined room {RoomId} (Host: {HostPeerId}, seq={LastSeq}). Requesting snapshot...");
 
             // Request initial full snapshot from Host
@@ -636,6 +727,7 @@ namespace VRCCollab.Editor.Core
             _pendingAction = PendingAction.None;
 
             SyncPeerList(p.peers);
+            SendLocalVpmManifest("");
             AddLog($"Session resumed ({Role}) in {RoomId}. Replaying {p.replayedCount} missed ops.");
 
             if (p.needSnapshot && !IsHost)
@@ -644,6 +736,12 @@ namespace VRCCollab.Editor.Core
                 RequestSnapshotFromHost();
             }
             NotifyChanged();
+        }
+
+        private void SendLocalVpmManifest(string targetPeerId)
+        {
+            var manifest = _vpmChecker.CollectLocalManifest(PeerId);
+            SendRouted(MessageTypes.VpmManifest, manifest, targetPeerId);
         }
 
         private void SyncPeerList(List<PeerInfo> list)
@@ -774,10 +872,36 @@ namespace VRCCollab.Editor.Core
                     if (CollabSettings.SyncMaterials)
                         _materialSync.ApplyRemotePatch(JsonUtility.FromJson<MaterialPatchPayload>(env.payload));
                     break;
+                case MessageTypes.AssetUpdated:
+                    if (CollabSettings.LiveAssetFileSync)
+                        _assetSync.ApplyRemoteAssetUpdated(
+                            JsonUtility.FromJson<AssetUpdatedPayload>(env.payload),
+                            ActiveServerUrl(),
+                            RoomId,
+                            PeerId,
+                            CollabSettings.SessionResumeToken);
+                    break;
+                case MessageTypes.AssetDeleted:
+                    if (CollabSettings.LiveAssetFileSync)
+                        _assetSync.ApplyRemoteAssetDeleted(JsonUtility.FromJson<AssetDeletedPayload>(env.payload));
+                    break;
             }
         }
 
         // ---- Outgoing Senders ----
+
+        private string ActiveServerUrl()
+        {
+            return !string.IsNullOrEmpty(CollabSettings.SessionServerUrl)
+                ? CollabSettings.SessionServerUrl
+                : CollabSettings.ServerUrl;
+        }
+
+        private void SendRouted(string type, object payloadObj, string targetPeerId)
+        {
+            if (!IsConnected) return;
+            SendEnvelope(Envelope.Create(type, RoomId, PeerId, payloadObj, targetPeerId ?? ""));
+        }
 
         private void SendMutation(string type, object payloadObj)
         {

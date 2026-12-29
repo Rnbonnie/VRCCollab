@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/vrcnoobb/vrccollab/server/internal/blob"
 	p "github.com/vrcnoobb/vrccollab/server/internal/protocol"
 )
 
@@ -17,6 +18,7 @@ type room struct {
 	hostID  string
 	peers   map[string]*peer
 	history history
+	blobs   *blob.Room
 }
 
 type peer struct {
@@ -91,6 +93,9 @@ func (s *Session) create(profile p.CreateRoomPayload) {
 		code = roomCode()
 	}
 	r := &room{id: code, peers: make(map[string]*peer), history: history{capacity: m.cfg.History}}
+	if m.blobs != nil {
+		r.blobs = m.blobs.NewRoom()
+	}
 	m.rooms[code] = r
 	reply := s.attach(r, profile, host)
 	r.hostID = reply.PeerID
@@ -147,15 +152,16 @@ func (s *Session) resume(req p.ResumeSessionPayload) {
 	}
 }
 
-func (s *Session) leave() {
+func (s *Session) leave() *room {
 	who := s.peer
 	s.peer = nil
 	who.session = nil
 	r := who.room
 	r.remove(who, "left")
 	if who.isHost() {
-		s.manager.closeRoom(r)
+		return s.manager.closeRoom(r)
 	}
+	return nil
 }
 
 func (r *room) remove(who *peer, reason string) {
@@ -163,22 +169,24 @@ func (r *room) remove(who *peer, reason string) {
 	r.broadcast(nil, p.Control(p.PeerLeft, r.id, p.PeerLeftPayload{PeerID: who.info.PeerID, Reason: reason}))
 }
 
-func (m *Manager) expire(who *peer) {
+func (m *Manager) expire(who *peer) *room {
 	who.timer = nil
 	r := who.room
 	if !who.isHost() {
 		r.remove(who, "timeout")
-		return
+		return nil
 	}
 	r.broadcast(nil, p.Control(p.Error, r.id, p.ErrorPayload{
 		Code: "host_timeout", Message: "Host did not reconnect in time",
 	}))
-	m.closeRoom(r)
+	return m.closeRoom(r)
 }
 
 // Close outbound queues after the final notification so writers drain it
 // before sending the WebSocket close frame.
-func (m *Manager) closeRoom(r *room) {
+// The caller passes the detached room to finishClose after unlocking.
+func (m *Manager) closeRoom(r *room) *room {
+	m.cleanups.Add(1)
 	delete(m.rooms, r.id)
 	r.stopTimers()
 	for _, who := range r.peers {
@@ -187,4 +195,5 @@ func (m *Manager) closeRoom(r *room) {
 			s.finish()
 		}
 	}
+	return r
 }

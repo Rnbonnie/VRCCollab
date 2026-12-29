@@ -127,3 +127,90 @@ func TestShutdownClosesUpgradedSockets(t *testing.T) {
 	idle.wantClose()
 	r.health(0, 0)
 }
+
+func TestAssetSyncRouting(t *testing.T) {
+	r := start(t, room.DefaultConfig())
+	h := r.host()
+	g := h.join()
+	observer := h.join(g)
+	otherRoom := r.host()
+	for _, tc := range []struct{ kind, data string }{
+		{"vpm_manifest", fmt.Sprintf(`{"peerId":%q,"unityVersion":"2022.3.22f1","packages":[{"name":"com.vrchat.avatars","version":"3.10.6"}],"detectedShaders":["lilToon"]}`, h.id)},
+		{"asset_manifest", `{"manifestId":"mf_1","scopeLabel":"Scene","chunkIndex":0,"totalChunks":1,"entries":[]}`},
+		{"asset_available", `{"manifestId":"mf_1","uploadedHashes":["abc"],"failedHashes":[],"done":true}`},
+	} {
+		h.send(tc.kind, g.id, tc.data)
+		e := g.want(tc.kind)
+		if e.TargetID != g.id || e.SenderID != h.id || e.Payload != tc.data {
+			t.Fatal(e)
+		}
+		observer.ping()
+		h.send(tc.kind, "", tc.data)
+		e = g.want(tc.kind)
+		if e.TargetID != "" || e.SenderID != h.id || e.Payload != tc.data || observer.want(tc.kind) != e {
+			t.Fatal(e)
+		}
+		h.ping()
+	}
+	request := fmt.Sprintf(`{"manifestId":"mf_1","requesterPeerId":%q,"hashes":["abc"]}`, g.id)
+	for _, target := range []string{"", h.id, observer.id} {
+		receiver, bystander := h, observer
+		if target == observer.id {
+			receiver, bystander = observer, h
+		}
+		g.send("asset_need", target, request)
+		e := receiver.want("asset_need")
+		if e.SenderID != g.id || e.TargetID != receiver.id || e.Payload != request {
+			t.Fatal(e)
+		}
+		bystander.ping()
+		g.ping()
+	}
+	g.send("asset_need", otherRoom.id, request)
+	g.wantError("bad_message")
+	otherRoom.ping()
+	g.send("vpm_manifest", "", fmt.Sprintf(`{"peerId":%q}`, h.id))
+	g.wantError("unauthorized")
+	g.send("asset_need", "", `{"requesterPeerId":"p_forged"}`)
+	g.wantError("unauthorized")
+	g.send("asset_manifest", "", `{"entries":[{"metaSize":"bad"}]}`)
+	g.wantError("bad_message")
+	g.conn.Close()
+	r.health(2, 3)
+	g = g.resume(h.id, 0, 0, false)
+	g.ping()
+}
+
+func TestAssetMutationReplay(t *testing.T) {
+	r := start(t, room.DefaultConfig())
+	h := r.host()
+	g := h.join()
+	observer := h.join(g)
+	h.mutate(1)
+	g.replay(h, 1, 1)
+	observer.replay(h, 1, 1)
+	observer.conn.Close()
+	r.health(1, 2)
+
+	updated := `{"entry":{"path":"Assets/A.png","guid":"a","sha256":"abc","size":1048576,"metaSha256":"def","metaSize":1240}}`
+	h.send("asset_updated", g.id, updated)
+	h.ack(2)
+	u := g.want("asset_updated")
+	if u.Seq != 2 || u.TargetID != "" || u.SenderID != h.id || u.Payload != updated {
+		t.Fatal(u)
+	}
+	h.send("asset_available", "", `{"manifestId":"mf_1","done":true}`)
+	g.want("asset_available")
+	deleted := `{"path":"Assets/A.png","guid":"a"}`
+	g.send("asset_deleted", h.id, deleted)
+	g.ack(3)
+	d := h.want("asset_deleted")
+	if d.Seq != 3 || d.TargetID != "" || d.SenderID != g.id || d.Payload != deleted {
+		t.Fatal(d)
+	}
+	observer = observer.resume(h.id, 1, 3, false)
+	if observer.want("asset_updated") != u || observer.want("asset_deleted") != d {
+		t.Fatal("asset replay differs from live delivery")
+	}
+	observer.ping()
+}

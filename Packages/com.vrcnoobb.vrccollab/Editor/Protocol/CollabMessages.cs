@@ -32,6 +32,12 @@ namespace VRCCollab.Editor.Protocol
         public const string SnapshotRequest = "snapshot_request";
         public const string SnapshotChunk = "snapshot_chunk";
 
+        // Stage 2: VPM & Asset Sync (Routed, seq = 0)
+        public const string VpmManifest = "vpm_manifest";
+        public const string AssetManifest = "asset_manifest";
+        public const string AssetNeed = "asset_need";
+        public const string AssetAvailable = "asset_available";
+
         // Mutation Operations (Sequenced & Buffered)
         public const string GoCreate = "go_create";
         public const string GoDestroy = "go_destroy";
@@ -42,6 +48,8 @@ namespace VRCCollab.Editor.Protocol
         public const string ComponentRemove = "component_remove";
         public const string PropertyPatch = "property_patch";
         public const string MaterialPatch = "material_patch";
+        public const string AssetUpdated = "asset_updated";
+        public const string AssetDeleted = "asset_deleted";
     }
 
     [Serializable]
@@ -482,6 +490,75 @@ namespace VRCCollab.Editor.Protocol
         public string sceneName = "";
         public List<GoCreatePayload> objects = new List<GoCreatePayload>();
         public List<MaterialPatchPayload> materials = new List<MaterialPatchPayload>();
+    }
+
+    // ---- Stage 2: VPM Compatibility & Asset Sync DTOs ----
+
+    [Serializable]
+    public class VpmPackageDto
+    {
+        public string name = "";
+        public string version = "";
+    }
+
+    [Serializable]
+    public class VpmManifestPayload
+    {
+        public string peerId = "";
+        public string unityVersion = "";
+        public List<VpmPackageDto> packages = new List<VpmPackageDto>();
+        public List<string> detectedShaders = new List<string>();
+    }
+
+    [Serializable]
+    public class AssetEntryDto
+    {
+        public string path = "";
+        public string guid = "";
+        public string sha256 = "";
+        public long size;
+        public string metaSha256 = "";
+        public long metaSize;
+    }
+
+    [Serializable]
+    public class AssetManifestPayload
+    {
+        public string manifestId = "";
+        public string scopeLabel = "";
+        public int chunkIndex;
+        public int totalChunks;
+        public List<AssetEntryDto> entries = new List<AssetEntryDto>();
+    }
+
+    [Serializable]
+    public class AssetNeedPayload
+    {
+        public string manifestId = "";
+        public string requesterPeerId = "";
+        public List<string> hashes = new List<string>();
+    }
+
+    [Serializable]
+    public class AssetAvailablePayload
+    {
+        public string manifestId = "";
+        public List<string> uploadedHashes = new List<string>();
+        public List<string> failedHashes = new List<string>();
+        public bool done;
+    }
+
+    [Serializable]
+    public class AssetUpdatedPayload
+    {
+        public AssetEntryDto entry = new AssetEntryDto();
+    }
+
+    [Serializable]
+    public class AssetDeletedPayload
+    {
+        public string path = "";
+        public string guid = "";
     }
 
     // ---- Math Conversion Helpers ----

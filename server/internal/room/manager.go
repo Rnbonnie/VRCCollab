@@ -2,9 +2,12 @@
 package room
 
 import (
+	"crypto/subtle"
+	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/vrcnoobb/vrccollab/server/internal/blob"
 	p "github.com/vrcnoobb/vrccollab/server/internal/protocol"
 )
 
@@ -28,16 +31,44 @@ func (c Config) Valid() bool {
 type Manager struct {
 	mu       sync.Mutex
 	cfg      Config
+	blobs    *blob.Store
+	cleanups sync.WaitGroup
 	rooms    map[string]*room
 	sessions map[*Session]struct{}
 	closed   bool
 }
 
 func New(cfg Config) *Manager {
+	return NewWithBlobs(cfg, nil)
+}
+
+func NewWithBlobs(cfg Config, store *blob.Store) *Manager {
 	if !cfg.Valid() {
 		panic("invalid relay configuration")
 	}
-	return &Manager{cfg: cfg, rooms: make(map[string]*room), sessions: make(map[*Session]struct{})}
+	return &Manager{cfg: cfg, blobs: store, rooms: make(map[string]*room), sessions: make(map[*Session]struct{})}
+}
+
+// AuthenticatePeer accepts a disconnected peer only during its resume window.
+func (m *Manager) AuthenticatePeer(roomID, peerID, resumeToken string) (existsRoom bool, ok bool) {
+	_, existsRoom, ok = m.PeerBlobs(roomID, peerID, resumeToken)
+	return existsRoom, ok
+}
+
+// PeerBlobs binds authentication and storage lookup to the same room lifetime.
+func (m *Manager) PeerBlobs(roomID, peerID, resumeToken string) (files *blob.Room, existsRoom, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.rooms[roomID]
+	if r == nil {
+		return nil, false, false
+	}
+	who := r.peers[peerID]
+	if who == nil || (who.session == nil && !time.Now().Before(who.expires)) ||
+		subtle.ConstantTimeCompare([]byte(who.token), []byte(resumeToken)) != 1 {
+		return nil, true, false
+	}
+	return r.blobs, true, true
 }
 
 func (m *Manager) Counts() (rooms, peers int) {
@@ -53,15 +84,32 @@ func (m *Manager) Counts() (rooms, peers int) {
 
 func (m *Manager) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.closed = true
+	closing := make([]*room, 0, len(m.rooms))
 	for _, r := range m.rooms {
-		r.stopTimers()
+		closing = append(closing, m.closeRoom(r))
 	}
-	clear(m.rooms)
 	for s := range m.sessions {
-		s.peer = nil
 		s.finish()
+	}
+	m.mu.Unlock()
+	for _, r := range closing {
+		m.finishClose(r)
+	}
+	// A host timeout or leave may already have detached a room.
+	m.cleanups.Wait()
+}
+
+// Disk cleanup runs outside the membership lock so it cannot stall other rooms.
+func (m *Manager) finishClose(r *room) {
+	if r == nil {
+		return
+	}
+	defer m.cleanups.Done()
+	if r.blobs != nil {
+		if err := r.blobs.Close(); err != nil {
+			slog.Error("room blob cleanup failed", "room", r.id, "error", err)
+		}
 	}
 }
 
@@ -117,8 +165,12 @@ func (s *Session) fail(roomID, code, message string) {
 func (s *Session) Handle(data []byte) {
 	e, dto, ok := p.DecodeClient(data)
 	m := s.manager
+	var closed *room
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer func() {
+		m.mu.Unlock()
+		m.finishClose(closed)
+	}()
 	if s.closed {
 		return
 	}
@@ -158,7 +210,7 @@ func (s *Session) Handle(data []byte) {
 			return
 		}
 		if e.Type == p.LeaveRoom {
-			s.leave()
+			closed = s.leave()
 			return
 		}
 		s.relay(e, dto)
@@ -184,13 +236,15 @@ func (s *Session) Disconnect() {
 	var timer *time.Timer
 	timer = time.AfterFunc(m.cfg.Grace, func() {
 		m.mu.Lock()
-		defer m.mu.Unlock()
 		// Stop may race with a callback already waiting for mu. Never expire
 		// a peer that has since resumed, even if it disconnected again.
 		if who.timer != timer {
+			m.mu.Unlock()
 			return
 		}
-		m.expire(who)
+		closed := m.expire(who)
+		m.mu.Unlock()
+		m.finishClose(closed)
 	})
 	who.timer = timer
 	if who.isHost() {

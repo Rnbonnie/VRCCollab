@@ -36,6 +36,18 @@ func DecodeClient(data []byte) (Envelope, any, bool) {
 		dto = new(SnapshotRequestPayload)
 	case SnapshotChunk:
 		dto = new(SnapshotChunkPayload)
+	case VpmManifest:
+		dto = new(VpmManifestPayload)
+	case AssetManifest:
+		dto = new(AssetManifestPayload)
+	case AssetNeed:
+		dto = new(AssetNeedPayload)
+	case AssetAvailable:
+		dto = new(AssetAvailablePayload)
+	case AssetUpdated:
+		dto = new(AssetUpdatedPayload)
+	case AssetDeleted:
+		dto = new(AssetDeletedPayload)
 	case GoCreate:
 		dto = new(GoCreatePayload)
 	case GoDestroy:

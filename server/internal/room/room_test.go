@@ -1,6 +1,7 @@
 package room
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 
@@ -60,4 +61,28 @@ func TestSlowReaderAborted(t *testing.T) {
 	default:
 		t.Fatal("other session was blocked")
 	}
+}
+
+func TestAuthenticatePeer(t *testing.T) {
+	m := New(DefaultConfig())
+	defer m.Close()
+	s := m.Open()
+	s.Handle([]byte(`{"v":1,"type":"create_room","payload":"{}"}`))
+	var host p.RoomCreatedPayload
+	if err := json.Unmarshal([]byte((<-s.Outgoing())[0].Payload), &host); err != nil {
+		t.Fatal(err)
+	}
+	check := func(token string, wantRoom, wantOK bool) {
+		t.Helper()
+		exists, ok := m.AuthenticatePeer(host.RoomID, host.PeerID, token)
+		if exists != wantRoom || ok != wantOK {
+			t.Fatalf("got exists=%t ok=%t, want %t %t", exists, ok, wantRoom, wantOK)
+		}
+	}
+	check(host.ResumeToken, true, true)
+	check("", true, false)
+	s.Disconnect()
+	check(host.ResumeToken, true, true)
+	m.Close()
+	check(host.ResumeToken, false, false)
 }

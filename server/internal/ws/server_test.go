@@ -25,7 +25,11 @@ type relay struct {
 
 func start(t *testing.T, cfg room.Config) *relay {
 	t.Helper()
-	h := ws.New(cfg)
+	return startHandler(t, ws.New(cfg))
+}
+
+func startHandler(t *testing.T, h *ws.Handler) *relay {
+	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(func() {
 		srv.Close()

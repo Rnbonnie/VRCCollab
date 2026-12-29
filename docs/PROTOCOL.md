@@ -385,3 +385,124 @@ Note: Relay does not interpret `data`; maximum WebSocket frame size should be at
   ]
 }
 ```
+
+---
+
+## 6. Stage 2: VPM Compatibility, HTTP Blob Store & Asset Sync
+
+### 6.1 Additional WebSocket Message Types
+
+1. **Routed Sync / Control Messages (`seq = 0`, NOT buffered)**:
+   - `vpm_manifest`: Broadcast to all other peers in room (or unicast if `targetId` is set).
+   - `asset_manifest`: Unicast to `targetId` if set, else broadcast to all other peers in room.
+   - `asset_need`: Guest -> Host (if `targetId` is empty, relay routes to current Host).
+   - `asset_available`: Host -> Guest (unicast to `targetId` if set, else broadcast to all other peers).
+2. **Sequenced Asset Mutation Operations (assigned monotonic `seq`, stored in ring buffer, `op_ack` to sender)**:
+   - `asset_updated`
+   - `asset_deleted`
+
+### 6.2 WebSocket Payloads
+
+#### `vpm_manifest`
+```json
+{
+  "peerId": "p_abc123",
+  "unityVersion": "2022.3.22f1",
+  "packages": [
+    { "name": "com.vrchat.avatars", "version": "3.10.6" },
+    { "name": "jp.lilxyzw.liltoon", "version": "2.4.1" },
+    { "name": "com.poiyomi.toon", "version": "10.0.30" }
+  ],
+  "detectedShaders": ["lilToon", ".poiyomi/Poiyomi Toon"]
+}
+```
+
+#### `AssetEntryDto`
+```json
+{
+  "path": "Assets/Avatar/Textures/Body.png",
+  "guid": "a1b2c3d4e5f6...",
+  "sha256": "64-char-lowercase-hex",
+  "size": 1048576,
+  "metaSha256": "64-char-lowercase-hex",
+  "metaSize": 1240
+}
+```
+
+#### `asset_manifest`
+```json
+{
+  "manifestId": "mf_abc123",
+  "scopeLabel": "Active Scene (aria_zzz)",
+  "chunkIndex": 0,
+  "totalChunks": 1,
+  "entries": [ ]
+}
+```
+
+#### `asset_need` (Guest -> Host)
+```json
+{
+  "manifestId": "mf_abc123",
+  "requesterPeerId": "p_def456",
+  "hashes": ["sha256_1", "sha256_2"]
+}
+```
+
+#### `asset_available` (Host -> Guest)
+```json
+{
+  "manifestId": "mf_abc123",
+  "uploadedHashes": ["sha256_1", "sha256_2"],
+  "failedHashes": [],
+  "done": true
+}
+```
+
+#### `asset_updated` (Sequenced Mutation Op)
+```json
+{
+  "entry": {
+    "path": "Assets/Avatar/Textures/Body.png",
+    "guid": "a1b2c3d4e5f6...",
+    "sha256": "64-char-lowercase-hex",
+    "size": 1048576,
+    "metaSha256": "64-char-lowercase-hex",
+    "metaSize": 1240
+  }
+}
+```
+
+#### `asset_deleted` (Sequenced Mutation Op)
+```json
+{
+  "path": "Assets/Avatar/Textures/Old.png",
+  "guid": "a1b2c3d4e5f6..."
+}
+```
+
+### 6.3 Content-Addressed HTTP Blob Store (Relay Server)
+
+All blob endpoints require room membership headers:
+- `X-Peer-Id: <peerId>`
+- `X-Resume-Token: <resumeToken>`
+
+Validation rules:
+- `roomId` must refer to an active room, and `(X-Peer-Id, X-Resume-Token)` must match an existing peer in that room (otherwise `401 Unauthorized` or `404 Not Found`).
+- `sha256` must be exactly 64 lowercase hexadecimal characters (`^[0-9a-f]{64}$`, otherwise `400 Bad Request`).
+- Blobs are stored on disk under a per-room temporary directory (streamed, never buffered wholly in RAM) and deleted automatically when the room closes or the server shuts down.
+
+Endpoints:
+1. **`HEAD /rooms/{roomId}/blobs/{sha256}`**
+   - `200 OK` with `Content-Length: <bytes>` if blob exists in room store.
+   - `404 Not Found` if absent.
+2. **`PUT /rooms/{roomId}/blobs/{sha256}`**
+   - Streams request body to a temp file while computing SHA-256.
+   - Enforces per-blob max size (default `256 MB`, `-max-blob-mb`) and per-room total quota (default `2048 MB`, `-max-room-mb`). Returns `413 Payload Too Large` if exceeded.
+   - Verifies computed SHA-256 equals URL `{sha256}` (otherwise removes temp file and returns `400 Bad Request`).
+   - Atomically moves into room blob store (deduplicated if already present).
+   - Returns `200 OK` JSON: `{"sha256":"...","size":12345}`.
+3. **`GET /rooms/{roomId}/blobs/{sha256}`**
+   - Streams file bytes with `Content-Type: application/octet-stream` and `Content-Length`.
+   - Returns `404 Not Found` if absent.
+

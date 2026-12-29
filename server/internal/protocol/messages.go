@@ -27,6 +27,12 @@ const (
 	SoftLock        = "soft_lock"
 	SnapshotRequest = "snapshot_request"
 	SnapshotChunk   = "snapshot_chunk"
+	VpmManifest     = "vpm_manifest"
+	AssetManifest   = "asset_manifest"
+	AssetNeed       = "asset_need"
+	AssetAvailable  = "asset_available"
+	AssetUpdated    = "asset_updated"
+	AssetDeleted    = "asset_deleted"
 	GoCreate        = "go_create"
 	GoDestroy       = "go_destroy"
 	GoReparent      = "go_reparent"
@@ -49,10 +55,18 @@ func IsControl(t string) bool {
 
 func IsPresence(t string) bool { return t == PresenceUpdate || t == SoftLock }
 func IsSnapshot(t string) bool { return t == SnapshotRequest || t == SnapshotChunk }
+func IsRoutedSync(t string) bool {
+	switch t {
+	case VpmManifest, AssetManifest, AssetNeed, AssetAvailable:
+		return true
+	}
+	return false
+}
+
 func IsMutation(t string) bool {
 	switch t {
 	case GoCreate, GoDestroy, GoReparent, GoMeta, TransformUpdate,
-		ComponentAdd, ComponentRemove, PropertyPatch, MaterialPatch:
+		ComponentAdd, ComponentRemove, PropertyPatch, MaterialPatch, AssetUpdated, AssetDeleted:
 		return true
 	}
 	return false
@@ -286,4 +300,55 @@ type Texture struct {
 	LocalFileID int64      `json:"localFileId"`
 	Scale       [2]float64 `json:"scale"`
 	Offset      [2]float64 `json:"offset"`
+}
+
+type VpmPackageDto struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type VpmManifestPayload struct {
+	PeerID          string          `json:"peerId"`
+	UnityVersion    string          `json:"unityVersion"`
+	Packages        []VpmPackageDto `json:"packages"`
+	DetectedShaders []string        `json:"detectedShaders"`
+}
+
+type AssetEntryDto struct {
+	Path       string `json:"path"`
+	GUID       string `json:"guid"`
+	SHA256     string `json:"sha256"`
+	Size       int64  `json:"size"`
+	MetaSHA256 string `json:"metaSha256"`
+	MetaSize   int64  `json:"metaSize"`
+}
+
+type AssetManifestPayload struct {
+	ManifestID  string          `json:"manifestId"`
+	ScopeLabel  string          `json:"scopeLabel"`
+	ChunkIndex  int             `json:"chunkIndex"`
+	TotalChunks int             `json:"totalChunks"`
+	Entries     []AssetEntryDto `json:"entries"`
+}
+
+type AssetNeedPayload struct {
+	ManifestID      string   `json:"manifestId"`
+	RequesterPeerID string   `json:"requesterPeerId"`
+	Hashes          []string `json:"hashes"`
+}
+
+type AssetAvailablePayload struct {
+	ManifestID     string   `json:"manifestId"`
+	UploadedHashes []string `json:"uploadedHashes"`
+	FailedHashes   []string `json:"failedHashes"`
+	Done           bool     `json:"done"`
+}
+
+type AssetUpdatedPayload struct {
+	Entry AssetEntryDto `json:"entry"`
+}
+
+type AssetDeletedPayload struct {
+	Path string `json:"path"`
+	GUID string `json:"guid"`
 }

@@ -22,6 +22,10 @@ func (s *Session) relay(e p.Envelope, dto any) {
 		claimedID = v.PeerID
 	case *p.SoftLockPayload:
 		claimedID = v.PeerID
+	case *p.VpmManifestPayload:
+		claimedID = v.PeerID
+	case *p.AssetNeedPayload:
+		claimedID = v.RequesterPeerID
 	case *p.SnapshotRequestPayload:
 		claimedID = v.RequesterPeerID
 	}
@@ -39,6 +43,15 @@ func (s *Session) relay(e p.Envelope, dto any) {
 	case p.IsPresence(e.Type):
 		e.TargetID = ""
 		r.broadcast(who, e)
+	case p.IsRoutedSync(e.Type):
+		if e.Type == p.AssetNeed && e.TargetID == "" {
+			e.TargetID = r.hostID
+		}
+		if e.TargetID == "" {
+			r.broadcast(who, e)
+		} else {
+			s.unicast(e)
+		}
 	case p.IsSnapshot(e.Type):
 		s.snapshot(e)
 	}
@@ -62,9 +75,14 @@ func (s *Session) snapshot(e p.Envelope) {
 			return
 		}
 	}
+	s.unicast(e)
+}
+
+func (s *Session) unicast(e p.Envelope) {
+	r := s.peer.room
 	target := r.peers[e.TargetID]
 	if target == nil || target.session == nil {
-		s.fail(r.id, "bad_message", "Snapshot recipient is unavailable")
+		s.fail(r.id, "bad_message", "Recipient is unavailable")
 		return
 	}
 	target.session.send(e)

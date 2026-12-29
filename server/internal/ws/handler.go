@@ -4,12 +4,14 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/vrcnoobb/vrccollab/server/internal/blob"
 	"github.com/vrcnoobb/vrccollab/server/internal/room"
 )
 
@@ -23,19 +25,40 @@ const (
 type Handler struct {
 	mux      *http.ServeMux
 	rooms    *room.Manager
+	blobs    *blob.Store
 	upgrader websocket.Upgrader
 	mu       sync.Mutex
 	active   sync.WaitGroup
 }
 
 func New(cfg room.Config) *Handler {
+	h, err := NewWithBlobs(cfg, blob.DefaultConfig())
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+func NewWithBlobs(cfg room.Config, storage blob.Config) (*Handler, error) {
+	if !cfg.Valid() {
+		return nil, errors.New("invalid relay configuration")
+	}
+	store, err := blob.New(storage)
+	if err != nil {
+		return nil, err
+	}
 	h := &Handler{
-		mux: http.NewServeMux(), rooms: room.New(cfg),
+		blobs:    store,
+		mux:      http.NewServeMux(),
+		rooms:    room.NewWithBlobs(cfg, store),
 		upgrader: websocket.Upgrader{HandshakeTimeout: 5 * time.Second},
 	}
 	h.mux.HandleFunc("GET /healthz", h.health)
 	h.mux.HandleFunc("GET /ws", h.connect)
-	return h
+	// Go's GET pattern also matches HEAD.
+	h.mux.HandleFunc("GET /rooms/{roomId}/blobs/{sha256...}", h.serveBlob)
+	h.mux.HandleFunc("PUT /rooms/{roomId}/blobs/{sha256...}", h.serveBlob)
+	return h, nil
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -92,14 +115,15 @@ func (h *Handler) connect(w http.ResponseWriter, req *http.Request) {
 func (h *Handler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.rooms.Close()
+	err := h.blobs.Close()
 	h.mu.Unlock()
 	done := make(chan struct{})
 	go func() { h.active.Wait(); close(done) }()
 	select {
 	case <-done:
-		return nil
+		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		return errors.Join(err, ctx.Err())
 	}
 }
 
