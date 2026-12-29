@@ -185,6 +185,44 @@ namespace VRCCollab.Editor.Core
             set => SessionState.SetBool(SessionPrefix + "LocalRelayRunningBindAll", value);
         }
 
+        // ---- Stage 4: Checkpoints, VRChat Auto-Sync & Public Tunnel ----
+
+        public static bool AutoCheckpointOnSync
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "AutoCheckpointOnSync", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "AutoCheckpointOnSync", value);
+        }
+
+        public static bool AutoSyncVrcAssets
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "AutoSyncVrcAssets", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "AutoSyncVrcAssets", value);
+        }
+
+        public static string CloudflaredBinaryPath
+        {
+            get => EditorPrefs.GetString(PrefPrefix + "CloudflaredBinaryPath", "");
+            set => EditorPrefs.SetString(PrefPrefix + "CloudflaredBinaryPath", value ?? "");
+        }
+
+        public static int TunnelPid
+        {
+            get => SessionState.GetInt(SessionPrefix + "TunnelPid", -1);
+            set => SessionState.SetInt(SessionPrefix + "TunnelPid", value);
+        }
+
+        public static string TunnelPublicUrl
+        {
+            get => SessionState.GetString(SessionPrefix + "TunnelPublicUrl", "");
+            set => SessionState.SetString(SessionPrefix + "TunnelPublicUrl", value ?? "");
+        }
+
+        public static int TunnelTargetPort
+        {
+            get => SessionState.GetInt(SessionPrefix + "TunnelTargetPort", 0);
+            set => SessionState.SetInt(SessionPrefix + "TunnelTargetPort", value);
+        }
+
         // ---- Domain-Reload Surviving SessionState ----
 
         public static bool SessionActive

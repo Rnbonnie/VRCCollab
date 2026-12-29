@@ -86,3 +86,88 @@ func TestAuthenticatePeer(t *testing.T) {
 	m.Close()
 	check(host.ResumeToken, false, false)
 }
+
+func TestScenePingAndChatBroadcast(t *testing.T) {
+	m := New(DefaultConfig())
+	defer m.Close()
+
+	host := m.Open()
+	defer host.Disconnect()
+	host.Handle([]byte(`{"v":1,"type":"create_room","payload":"{\"displayName\":\"Host\",\"defaultPermission\":\"viewer\"}"}`))
+	var created p.RoomCreatedPayload
+	if err := json.Unmarshal([]byte((<-host.Outgoing())[0].Payload), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	viewer := m.Open()
+	defer viewer.Disconnect()
+	joinEnv := p.Envelope{
+		V:       1,
+		Type:    p.JoinRoom,
+		RoomID:  created.RoomID,
+		Payload: `{"roomId":"` + created.RoomID + `","displayName":"Viewer"}`,
+	}
+	rawJoin, _ := json.Marshal(joinEnv)
+	viewer.Handle(rawJoin)
+	var joined p.RoomJoinedPayload
+	if err := json.Unmarshal([]byte((<-viewer.Outgoing())[0].Payload), &joined); err != nil {
+		t.Fatal(err)
+	}
+	if joined.Permission != p.PermViewer {
+		t.Fatalf("expected viewer permission, got %q", joined.Permission)
+	}
+	// Drain peer_joined on host
+	<-host.Outgoing()
+
+	// Viewer should be allowed to send scene_ping and chat_message
+	pingBytes, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.ScenePing,
+		RoomID:  created.RoomID,
+		Payload: `{"peerId":"` + joined.PeerID + `","displayName":"Viewer","color":"#4EA1FF","position":[1.5,2.0,-3.0],"label":"Look here"}`,
+	})
+	viewer.Handle(pingBytes)
+	gotPing := (<-host.Outgoing())[0]
+	if gotPing.Type != p.ScenePing || gotPing.SenderID != joined.PeerID {
+		t.Fatalf("unexpected ping relay: %+v", gotPing)
+	}
+
+	chatBytes, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.ChatMessage,
+		RoomID:  created.RoomID,
+		Payload: `{"peerId":"` + joined.PeerID + `","displayName":"Viewer","text":"Check left ear bone","hasFocusPos":true,"focusPos":[0,1.6,0]}`,
+	})
+	viewer.Handle(chatBytes)
+	gotChat := (<-host.Outgoing())[0]
+	if gotChat.Type != p.ChatMessage || gotChat.SenderID != joined.PeerID {
+		t.Fatalf("unexpected chat relay: %+v", gotChat)
+	}
+
+	// Empty chat should be rejected
+	emptyChat, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.ChatMessage,
+		RoomID:  created.RoomID,
+		Payload: `{"peerId":"` + joined.PeerID + `","text":"   "}`,
+	})
+	viewer.Handle(emptyChat)
+	gotErr := (<-viewer.Outgoing())[0]
+	if gotErr.Type != p.Error {
+		t.Fatalf("expected error for empty chat, got %+v", gotErr)
+	}
+
+	// Spoofed peerId on ping should be rejected
+	spoofPing, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.ScenePing,
+		RoomID:  created.RoomID,
+		Payload: `{"peerId":"` + created.PeerID + `","position":[0,0,0]}`,
+	})
+	viewer.Handle(spoofPing)
+	gotSpoofErr := (<-viewer.Outgoing())[0]
+	if gotSpoofErr.Type != p.Error {
+		t.Fatalf("expected error for spoofed peerId, got %+v", gotSpoofErr)
+	}
+}
+

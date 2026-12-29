@@ -151,6 +151,17 @@ namespace VRCCollab.Editor.Sync
                 catch { }
             }
 
+            // 2b. Always record our own VRCCollab plugin version (works for UPM git/file/VPM installs)
+            try
+            {
+                var selfPkg = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VpmCompatibilityChecker).Assembly);
+                if (selfPkg != null && !string.IsNullOrEmpty(selfPkg.name) && !string.IsNullOrEmpty(selfPkg.version))
+                {
+                    packages[selfPkg.name] = selfPkg.version;
+                }
+            }
+            catch { }
+
             foreach (var kv in packages)
             {
                 manifest.packages.Add(new VpmPackageDto { name = kv.Key, version = kv.Value });
@@ -303,7 +314,21 @@ namespace VRCCollab.Editor.Sync
                 foreach (var rp in remotePkgs)
                 {
                     if (string.Equals(rp.Key, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (localPkgs.TryGetValue(rp.Key, out string localCollabVer) &&
+                            !string.IsNullOrEmpty(rp.Value) &&
+                            !string.IsNullOrEmpty(localCollabVer) &&
+                            localCollabVer != rp.Value)
+                        {
+                            _issues.Add(new VpmCompatibilityIssue
+                            {
+                                Severity = VpmIssueSeverity.Error,
+                                Title = "VRCCollab plugin version mismatch",
+                                Detail = $"Local: v{localCollabVer} vs {who}: v{rp.Value}. Update VRCCollab on both editors to prevent sync issues!"
+                            });
+                        }
                         continue;
+                    }
 
                     if (!localPkgs.TryGetValue(rp.Key, out string localVer))
                     {

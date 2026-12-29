@@ -1,9 +1,16 @@
 package room
 
 import (
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	p "github.com/vrcnoobb/vrccollab/server/internal/protocol"
+)
+
+const (
+	maxChatRunes      = 1000
+	maxPingLabelRunes = 120
 )
 
 func (s *Session) relay(e p.Envelope, dto any) {
@@ -21,6 +28,10 @@ func (s *Session) relay(e p.Envelope, dto any) {
 	case *p.PresenceUpdatePayload:
 		claimedID = v.PeerID
 	case *p.SoftLockPayload:
+		claimedID = v.PeerID
+	case *p.ScenePingPayload:
+		claimedID = v.PeerID
+	case *p.ChatMessagePayload:
 		claimedID = v.PeerID
 	case *p.VpmManifestPayload:
 		claimedID = v.PeerID
@@ -48,6 +59,19 @@ func (s *Session) relay(e p.Envelope, dto any) {
 		if sl, ok := dto.(*p.SoftLockPayload); ok && sl.Locked && !who.canEdit() {
 			s.fail(r.id, "read_only", "Read-only viewer cannot acquire locks")
 			return
+		}
+		if cm, ok := dto.(*p.ChatMessagePayload); ok {
+			trimmed := strings.TrimSpace(cm.Text)
+			if trimmed == "" || utf8.RuneCountInString(trimmed) > maxChatRunes {
+				s.fail(r.id, "bad_message", "Chat message must be 1..1000 characters")
+				return
+			}
+		}
+		if sp, ok := dto.(*p.ScenePingPayload); ok {
+			if utf8.RuneCountInString(sp.Label) > maxPingLabelRunes {
+				s.fail(r.id, "bad_message", "Ping label is too long")
+				return
+			}
 		}
 		e.TargetID = ""
 		r.broadcast(who, e)

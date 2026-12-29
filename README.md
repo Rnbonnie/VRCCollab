@@ -1,111 +1,159 @@
 # VRCCollab
 
-Real-time collaborative Unity Editor plugin for VRChat avatar creation (`Unity 2022.3.22f1`), backed by a lightweight Go WebSocket + HTTP Blob relay server.
+Work on the same **VRChat Avatar** in **Unity 2022.3.22f1** together in real time — like Figma or Google Docs, directly inside the Unity Editor.
 
-## Implemented Features (Stages 1, 2 & 3)
-
-- **Go Relay Server (`server/`)**:
-  - Room creation with human-friendly codes (`VRC-XXXX-XX`), Guest joining, and Host/Editor/Viewer roles.
-  - Monotonic operation sequencing (`seq`) + ring buffer (`4096` ops default) for instant catch-up.
-  - **Domain Reload Grace Period** (default `60s`): survives Unity script recompiles and Play Mode without kicking guests or losing ops.
-  - **Content-Addressed HTTP Blob Store** (`HEAD/PUT/GET /rooms/{roomId}/blobs/{sha256}`): room-authenticated, streamed to per-room temp dirs (never buffered in RAM), SHA-256 verified, per-blob/per-room quotas, auto-cleaned when rooms close.
-  - **Server-Side Access Control & Moderation**: Host Join Approval queue (`requireApproval`), configurable default role (`editor` or `viewer`), live permission promotion/demotion, instant **Kick**, and hard server-side rejection of mutations (`read_only`) and blob uploads (`403 Forbidden`) from Read-Only Viewers.
-  - Unicast chunked Scene Snapshot routing, VPM/Asset manifest routing, ephemeral Presence & Soft-Lock broadcast, and `/healthz`.
-- **Unity Editor Plugin (`Packages/com.vrcnoobb.vrccollab`)**:
-  - **Editor-only assembly (`VRCCollab.Editor.asmdef`)** — 0 bytes compiled into VRChat avatar builds; never adds hidden scripts/components to avatars.
-  - **Zero external dependencies** — pure .NET Standard 2.1 `ClientWebSocket`, `HttpClient`, and `UnityEngine.JsonUtility`.
-  - **Live Scene & Hierarchy Sync** (`ObjectChangeEvents`): GameObject create/destroy/reparent/meta, Prefab instantiation, Component add/remove.
-  - **Smooth Transform Sync**: batched ~25 Hz broadcasting + smooth remote interpolation.
-  - **Universal Inspector Property Sync**: `SerializedObject`/`SerializedProperty` diff & patch for VRChat PhysBones, Contacts, AvatarDescriptor, SkinnedMeshRenderer BlendShapes, Modular Avatar, VRCFury, etc.
-  - **Dedicated Live Material Sync (lilToon & Poiyomi)**: live shader swaps (lilToon Opaque/Cutout/Transparent/Outline, Poiyomi lock/unlock), dynamic `stringTagMap` (ThryEditor `*Animated` & `OriginalShader` tags), `m_CustomRenderQueue`, keywords, floats/ints/colors/vectors/textures + tiling/offset, with debounced saving.
-  - **Built-in Local Relay Server Launcher**: start/stop `vrccollab-relay` directly from the Unity UI (1-click **Start Local Server & Host Room**), auto-detect LAN / Tailscale / Radmin / ZeroTier IPs, survive Domain Reloads, and auto-download prebuilt binaries from GitHub Releases.
-  - **1-Click Invite Links**: copy a single `vrccollab://<ip>:<port>/<room-code>` invite link on the Host and click **Paste & Join** on the Guest.
-  - **Permissions, Read-Only Viewers & Host Moderation**:
-    - Host can toggle **Require Host Approval** and **Default Read-Only** before or during a session.
-    - Pending guests wait in a lobby until the Host clicks **Allow Editor**, **Allow Viewer**, or **Deny**.
-    - Host can switch any collaborator between **Editor** and **Read-Only** live or **Kick** them immediately.
-    - Read-Only Viewers receive live Scene/Material/Asset updates and Presence while local edits are suppressed and blocked server-side.
-  - **Soft Locks (Scene Objects & Assets)**:
-    - Automatic soft-lock hints on active selection + manual **Lock / Unlock Selected** for GameObjects and `Assets/` files (Materials, AnimatorControllers, AnimationClips, VRC ExpressionsMenu/Parameters, etc.).
-    - Inspector warning banner (`<Peer> is editing/locked this`) with 1-click **View Peer**, `[LOCK]` badges in Hierarchy, and wireframe highlights in Scene View.
-  - **VPM & Shader Auto-Install + Compatibility Check**: exchanges `Packages/vpm-manifest.json`, detected `lilToon`/`Poiyomi` shaders, and safe HTTPS VPM repo URLs on join; automatically downloads (SHA-256 verified), extracts into `Packages/`, updates `Packages/vpm-manifest.json`, triggers `Client.Resolve()`, and resyncs the scene after Domain Reload so missing scripts and pink shaders resolve automatically.
-  - **Scoped Asset Sync (SHA-256 + exact `.meta` GUIDs)**: syncs only dependencies of the Active Scene or a selected Avatar Root (`.fbx`, `.mat`, `.png`, `.psd`, `.anim`, `.controller`, `.prefab`, `.asset`, audio, etc.) plus live file-watch for newly added/edited textures and assets. Strictly blocks `.cs`, `.dll`, `.exe`, `.asmdef`, and path traversal.
-  - **Real-Time Presence**: Scene View camera frustums, floating name badges, selection wireframes, Hierarchy selection pills, and 1-click "View" camera teleport.
-  - **NDMF / Play Mode safe**: automatically pauses outgoing sync during Play Mode and avatar builds.
+- **100% Editor-only** — adds zero scripts or components to your avatar and 0 bytes to VRChat builds.
+- **No paid server required** — host straight from Unity with 1 click, share over **Internet Tunnel** (no port forwarding), **LAN**, or **VPN** (Tailscale / Radmin / ZeroTier).
+- **VRChat-native** — live sync for Hierarchy, Transforms, PhysBones, BlendShapes, **lilToon & Poiyomi** materials, Animators, Expressions Menus/Parameters, Modular Avatar / VRCFury, plus automatic VPM package/shader installation.
 
 ---
 
-## Quick Start
+## 1. Installation (Windows, Linux, macOS)
 
-### 1. Install the Plugin into Unity `2022.3.22f1`
+Requires **Unity `2022.3.22f1`** (the official VRChat SDK Unity version).
 
-#### Option A — Directly from Git (recommended)
-1. Open **Window → Package Manager → `+` → Add package from git URL...**
-2. Paste:
+> **Important:** Make sure everyone in the room has the **same VRCCollab version** installed (VRCCollab will automatically warn you if versions differ).
+
+### Option A — VCC / ALCOM (Recommended, easiest updates)
+
+Works with **VRChat Creator Companion (VCC)** on Windows and **ALCOM** on Windows / Linux / macOS:
+
+1. Open **VCC** (or **ALCOM**) → **Settings → Packages → Add Repository**.
+2. Paste this VPM repository URL and click **Add**:
+   ```text
+   https://github.com/Rnbonnie/VRCCollab/releases/latest/download/index.json
    ```
+3. Open your avatar project in VCC / ALCOM → click **Manage Project** → click **`+`** next to **VRCCollab**.
+4. Launch the project in Unity.
+
+### Option B — Unity Package Manager (Git URL)
+
+Works on **Windows, Linux, and macOS** without VCC/ALCOM (requires [Git](https://git-scm.com/downloads) installed on your PC):
+
+1. Open your VRChat Avatar project in Unity `2022.3.22f1`.
+2. Go to **Window → Package Manager**.
+3. Click **`+`** (top-left) → **Add package from git URL...**
+4. Paste:
+   ```text
    https://github.com/Rnbonnie/VRCCollab.git?path=/Packages/com.vrcnoobb.vrccollab
    ```
+5. Click **Add** and wait for Unity to compile.
 
-Or add directly to `Packages/manifest.json` under `"dependencies"`:
-```json
-"com.vrcnoobb.vrccollab": "https://github.com/Rnbonnie/VRCCollab.git?path=/Packages/com.vrcnoobb.vrccollab"
-```
-To update later: click **Update** on `VRCCollab` in Package Manager (or remove its lock entry in `Packages/packages-lock.json`).
-
-#### Option B — VCC / ALCOM (VPM Repository, once a GitHub Release tag `v*` is published)
-Add the VPM listing URL in **VRChat Creator Companion (VCC)** or **ALCOM**:
-```
-https://github.com/Rnbonnie/VRCCollab/releases/latest/download/index.json
-```
-
-#### Option C — Local disk (for local development)
-1. **Window → Package Manager → `+` → Add package from disk...**
-2. Select `./Packages/com.vrcnoobb.vrccollab/package.json` inside your cloned `VRCCollab` directory.
-
-### 2. Host a Session Directly from Unity (Built-in Local Relay)
-
-1. Open **VRCCollab → Collab Window** on the Host Unity Editor.
-2. If you cloned the repo locally, build the relay binary once (or use **Built-in Local Relay Server → Download** once GitHub Releases are published, or click **Browse...** to select an existing binary):
-   ```bash
-   git clone https://github.com/Rnbonnie/VRCCollab.git
-   cd VRCCollab
-   nix-shell --run "cd server && go build -o bin/vrccollab-relay ./cmd/vrccollab-relay"
-   ```
-3. Optionally enable **Require Host Approval** or **Default Read-Only** in the Host section.
-4. Click **Start Local Server & Host Room** (leave **Accept LAN / VPN connections (0.0.0.0)** checked if friends are joining over LAN, Tailscale, Radmin VPN, or ZeroTier, and allow TCP port `8765` in your firewall).
-5. Pick your LAN or VPN endpoint under **Invite Link** and click **Copy Invite** (copies `vrccollab://<ip>:8765/VRC-XXXX-XX`).
-6. On the Guest's Unity Editor: open **VRCCollab → Collab Window**, click **Paste & Join** (or paste the invite link into **Invite / Room Code** and click **Join Room**).
-
-> **Dedicated / headless server:** You can also run the Go relay standalone on any Linux/macOS/Windows machine or VPS:
-> ```bash
-> ./server/bin/vrccollab-relay -addr 0.0.0.0:8765
-> curl http://127.0.0.1:8765/healthz
-> ```
-> Then enter `ws://<server-ip>:8765/ws` (or `wss://...` behind a TLS reverse proxy) in **Relay URL**.
+*To update later:* open Package Manager, select **VRCCollab**, and click **Update**.
 
 ---
 
-## Development, Releases & Verification
+## 2. Quick Start (First Session in 2 Minutes)
 
-- **Go Relay tests (`-race`)**:
-  ```bash
-  nix-shell --run "cd server && go vet ./... && go test -race -v ./..."
+Open the plugin window in Unity: **VRCCollab → Collab Window** (or **Window → VRCCollab**).
+
+### If You Are the Host (you have the avatar project)
+
+1. Set your **Display Name** and **User Color**.
+2. *(First time only)* Under **Built-in Local Relay Server**, click **Download**.
+   - VRCCollab automatically downloads the right relay binary for your OS (Windows / Linux / macOS).
+3. Click the green **Start Local Server & Host Room** button.
+4. Choose how your friend connects:
+   - **Over the Internet (Easiest — works through any router/firewall!):**
+     1. Under **Public Internet Tunnel (No Port Forwarding)**, click **Download** *(first time only)*.
+     2. Click **Start Public Tunnel** and wait ~2–4 seconds until it shows `● LIVE: ...trycloudflare.com`.
+     3. Pick **Internet Tunnel** in the **Invite** dropdown (top of the window) and click **Copy Invite**.
+   - **Same Wi-Fi / LAN or VPN (Tailscale, Radmin VPN, ZeroTier):**
+     1. Pick your LAN or VPN address in the **Invite** dropdown and click **Copy Invite**.
+5. Send the copied invite link (`vrccollabs://...` or `vrccollab://...`) to your friend!
+
+### If You Are the Guest (joining a friend)
+
+> **Tip:** Guests do **not** need the avatar files beforehand! You can join from a fresh VRChat Avatar project — VRCCollab will sync the avatar files, materials, and missing VPM packages automatically.
+
+1. Open Unity `2022.3.22f1` (an empty VRChat Avatar project or the same project).
+2. Open **VRCCollab → Collab Window**, set your **Display Name** and **User Color**.
+3. Copy the invite link your friend sent you, then click **Paste & Join**.
+4. If the Host uses shaders or tools you don't have yet (like `lilToon`, `Poiyomi`, `Modular Avatar`, `VRCFury`, `AAO`), click **Install Missing Packages & Shaders** (or leave auto-install enabled). Unity will install them and reload automatically while keeping you in the room.
+5. Wait for the asset sync bar to finish — your Scene View now matches the Host's avatar live!
+
+---
+
+## 3. OS-Specific Notes (Windows / Linux / macOS)
+
+> **Tip:** If you use the built-in **Public Internet Tunnel** (`Start Public Tunnel`), you do **not** need to open firewall ports or configure your router on **any** OS!
+
+### Windows
+- **VCC / ALCOM:** Both work out of the box.
+- **First-time Firewall prompt (LAN / VPN only):** When you click **Start Local Server**, Windows Defender Firewall may pop up — tick **Private networks** and click **Allow access**.
+- **If friends still cannot reach your LAN/VPN IP:** open PowerShell as Administrator and allow port `8765`:
+  ```powershell
+  New-NetFirewallRule -DisplayName "VRCCollab Relay" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow
   ```
-- **Cross-compile relay binaries for Linux, Windows & macOS** (outputs to `server/bin/`):
+- **SmartScreen / Antivirus:** Downloaded `vrccollab-relay` and `cloudflared` binaries are stored in `%LOCALAPPDATA%\VRCCollab\bin`.
+
+### Linux (Ubuntu, Arch, Fedora, NixOS, etc.)
+- **Package Manager:** Use [ALCOM](https://vrc-get.anatawa12.com/alcom/) (recommended) or Unity Package Manager Git URL.
+- **Execute permissions:** VRCCollab automatically runs `chmod +x` on downloaded `vrccollab-relay` and `cloudflared` binaries in `~/.local/share/VRCCollab/bin`.
+- **Firewall (LAN / VPN only — not needed for Internet Tunnel):**
+  - Ubuntu / Debian (`ufw`): `sudo ufw allow 8765/tcp`
+  - Fedora / RHEL (`firewalld`): `sudo firewall-cmd --add-port=8765/tcp`
+  - NixOS (temporary until reboot): `sudo nixos-firewall-tool open tcp 8765`
+
+### macOS (Apple Silicon M1–M4 & Intel)
+- **Package Manager:** Use [ALCOM](https://vrc-get.anatawa12.com/alcom/) or Unity Package Manager Git URL.
+- **Architecture:** VRCCollab automatically downloads the matching Apple Silicon (`arm64`) or Intel (`amd64`) binary for both `vrccollab-relay` and `cloudflared`.
+- **macOS Gatekeeper (if blocked on first run):** If macOS says the binary `"cannot be opened because the developer cannot be verified"`, clear the quarantine flag once in Terminal:
   ```bash
-  bash scripts/build-relay-binaries.sh
+  xattr -d com.apple.quarantine ~/.local/share/VRCCollab/bin/*
   ```
-- **Build VPM package `.zip` + `index.json`** (outputs to `dist/vpm/`):
-  ```bash
-  bash scripts/build-vpm-repo.sh
-  ```
-- **Publish automated GitHub Release** (builds all 5 relay binaries + VPM `.zip` + `index.json` via `.github/workflows/release.yml`):
-  ```bash
-  git tag v0.2.0
-  git push origin v0.2.0
-  ```
-- **Fast Unity C# compile verification (uses Unity 2022.3.22f1 Roslyn + Managed DLLs)**:
-  ```bash
-  bash scripts/verify-unity-compile.sh
-  ```
-- **Wire protocol spec**: [docs/PROTOCOL.md](docs/PROTOCOL.md)
+- **macOS Firewall (LAN / VPN only):** When prompted, click **Allow** for `vrccollab-relay` in **System Settings → Network → Firewall**.
+
+---
+
+## 4. What You Can Do Together
+
+| Feature | How to use it |
+|---|---|
+| **Live Scene & Avatar Editing** | Move, rotate, scale, add/delete objects, toggle components, edit BlendShapes, PhysBones, Contacts, Modular Avatar, VRCFury — everything syncs live. |
+| **Live lilToon & Poiyomi Materials** | Tweak colors, textures, outlines, render queue, lock/unlock shaders, and animated properties live. |
+| **VRChat Animators & Menus** | Edits to `.controller`, `.anim`, `.mask`, `VRCExpressionsMenu`, and `VRCExpressionParameters` auto-save (debounced) and sync to teammates. |
+| **3D Scene Pings ("Look Here!")** | Press **`Alt + Middle-Click`** anywhere in the Scene View (or click **Ping 3D**) to drop a pulsing 3D beacon visible to everyone. |
+| **Mini-Chat with `[Go]` Pins** | Chat inside the VRCCollab window. Toggle **Pin** to attach your selected object/view so teammates can click **`Go`** to teleport their camera there. |
+| **1-Click Safe Checkpoints** | Open **Scene Checkpoints** to save/restore compressed snapshots in `Library/VRCCollabCheckpoints/` (never touches `Assets/` or Git). Also auto-saves before your first remote sync! |
+| **Soft Locks** | Click **Lock Selected** on any GameObject, Material, or AnimatorController to warn teammates with an Inspector banner and Hierarchy `[LOCK]` pill. |
+| **Asset Conflict Protection** | If two people edit the same file at once, VRCCollab saves a backup in `Library/VRCCollabCheckpoints/conflicts/` and lets you pick **Keep Remote** or **Keep Local & Push**. |
+| **Permissions & Moderation** | Host can enable **Require Approval**, set **Default Read-Only** (Viewers can watch, ping, and chat without editing), switch roles live, or **Kick** peers. |
+| **NDMF & Play Mode Safe** | Outgoing sync pauses automatically during Play Mode and VRChat avatar builds, and resumes seamlessly after Unity Domain Reloads. |
+
+---
+
+## 5. Quick Troubleshooting
+
+- **Avatar looks pink or invisible on Guest:**
+  1. Check the **VRCCollab** window for a yellow/red **VPM / Shader** or **Version Mismatch** notice.
+  2. Click **Install Missing Packages & Shaders** (paid/custom shaders not in public VPM repos must be installed manually on both PCs).
+  3. If a teammate is on an older version of VRCCollab, update both sides to the latest release.
+- **Guest cannot connect to Host's LAN / VPN link:**
+  - Make sure **Allow LAN / VPN connections (0.0.0.0)** is checked in **Built-in Local Relay Server**, and port `8765` is allowed in the Host's firewall — **or** simply click **Start Public Tunnel** to bypass firewalls/routers completely.
+- **Security:** VRCCollab **never** transfers executable or script files (`.cs`, `.dll`, `.exe`, `.asmdef`, `.bat`, `.sh`, `.so`, `.dylib` are strictly blocked). Only safe avatar/scene assets (`.fbx`, `.png`, `.mat`, `.anim`, `.controller`, `.prefab`, `.asset`, audio, etc.) are synced.
+
+---
+
+## 6. Self-Hosting & Developers
+
+Want to run your own always-on TLS (`wss://`) relay server on a VPS with Docker + Caddy, or build from source?
+
+- **Self-Hosting & Deployment Guide:** [docs/DEPLOY.md](docs/DEPLOY.md) (Docker + Caddy auto-HTTPS, Cloudflare Tunnel, VPN Mesh, CLI flags)
+- **Wire Protocol Specification:** [docs/PROTOCOL.md](docs/PROTOCOL.md)
+
+### Build & Test Locally
+
+```bash
+# Run Go relay server tests with race detector
+cd server && go vet ./... && go test -race -v ./...
+
+# Cross-compile relay binaries (Windows / Linux / macOS) -> server/bin/
+bash scripts/build-relay-binaries.sh
+
+# Build VPM repository (.zip + index.json) -> dist/vpm/
+bash scripts/build-vpm-repo.sh
+
+# Verify Unity C# compilation with -warnaserror+
+bash scripts/verify-unity-compile.sh
+```

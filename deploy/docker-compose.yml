@@ -1,0 +1,36 @@
+services:
+  vrccollab-relay:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command:
+      - "-addr=:8765"
+      - "-blob-dir=/data/blobs"
+      - "-max-blob-mb=128"
+      - "-max-room-mb=2048"
+      - "-grace=60s"
+    volumes:
+      - relay_blobs:/data/blobs
+    expose:
+      - "8765"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - vrccollab-relay
+    environment:
+      - VRCCOLLAB_DOMAIN=${VRCCOLLAB_DOMAIN:-collab.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  relay_blobs:
+  caddy_data:
+  caddy_config:

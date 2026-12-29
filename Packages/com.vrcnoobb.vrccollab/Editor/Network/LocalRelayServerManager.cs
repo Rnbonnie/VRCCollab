@@ -524,10 +524,13 @@ namespace VRCCollab.Editor.Network
             if (string.IsNullOrEmpty(trimmed)) return false;
 
             if (trimmed.StartsWith("vrccollab://", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("vrccollabs://", StringComparison.OrdinalIgnoreCase))
+                trimmed.StartsWith("vrccollabs://", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("vrccollab+wss://", StringComparison.OrdinalIgnoreCase))
             {
-                bool tls = trimmed.StartsWith("vrccollabs://", StringComparison.OrdinalIgnoreCase);
-                string rest = trimmed.Substring(tls ? "vrccollabs://".Length : "vrccollab://".Length);
+                bool tls = trimmed.StartsWith("vrccollabs://", StringComparison.OrdinalIgnoreCase) ||
+                           trimmed.StartsWith("vrccollab+wss://", StringComparison.OrdinalIgnoreCase);
+                int schemeEnd = trimmed.IndexOf("://", StringComparison.Ordinal) + 3;
+                string rest = trimmed.Substring(schemeEnd);
                 int slash = rest.LastIndexOf('/');
                 if (slash <= 0 || slash >= rest.Length - 1) return false;
 

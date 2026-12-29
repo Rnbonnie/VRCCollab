@@ -134,7 +134,7 @@ func (c *client) ping() {
 func (r *relay) host() *client {
 	r.t.Helper()
 	c := r.dial()
-	c.send("create_room", "", `{"displayName":"Alice","color":"#4EA1FF","unityVersion":"2022.3.22f1","projectName":"aria_zzz"}`)
+	c.send("create_room", "", `{"displayName":"Alice","color":"#4EA1FF","unityVersion":"2022.3.22f1","projectName":"AvatarProject"}`)
 	e := c.want("room_created")
 	v := payload[p.RoomCreatedPayload](r.t, e)
 	if !regexp.MustCompile(`^VRC-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{2}$`).MatchString(v.RoomID) ||
@@ -151,7 +151,7 @@ func (h *client) join(existing ...*client) *client {
 	h.t.Helper()
 	g := h.dial()
 	g.roomID = h.roomID
-	g.send("join_room", "", fmt.Sprintf(`{"roomId":%q,"displayName":"Bob","color":"#FF6B6B","unityVersion":"2022.3.22f1","projectName":"aria_zzz"}`, g.roomID))
+	g.send("join_room", "", fmt.Sprintf(`{"roomId":%q,"displayName":"Bob","color":"#FF6B6B","unityVersion":"2022.3.22f1","projectName":"AvatarProject"}`, g.roomID))
 	e := g.want("room_joined")
 	v := payload[p.RoomJoinedPayload](g.t, e)
 	if v.RoomID != h.roomID || v.HostPeerID != h.id || v.Role != "guest" || v.PeerID == h.id ||
@@ -164,7 +164,7 @@ func (h *client) join(existing ...*client) *client {
 		info := payload[p.PeerJoinedPayload](g.t, other.want("peer_joined")).Peer
 		if info.PeerID != g.id || info.Role != "guest" || !info.Online ||
 			info.DisplayName != "Bob" || info.Color != "#FF6B6B" ||
-			info.ProjectName != "aria_zzz" || info.UnityVersion != "2022.3.22f1" {
+			info.ProjectName != "AvatarProject" || info.UnityVersion != "2022.3.22f1" {
 			g.t.Fatal(info)
 		}
 	}
@@ -186,7 +186,7 @@ func (r *relay) health(rooms, peers int) {
 		err = json.NewDecoder(res.Body).Decode(&body)
 		res.Body.Close()
 		if err != nil || res.StatusCode != 200 || res.Header.Get("Content-Type") != "application/json" ||
-			body.Status != "ok" || body.Version != "0.1.0" {
+			body.Status != "ok" || body.Version != "0.3.0" {
 			r.t.Fatalf("invalid health: %+v, %v", body, err)
 		}
 		if body.Rooms == rooms && body.Peers == peers {

@@ -48,12 +48,17 @@ namespace VRCCollab.Editor.Core
         private readonly SceneSnapshotSerializer _snapshotSerializer;
         private readonly PresenceTracker _presenceTracker;
         private readonly SoftLockManager _softLocks;
+        private readonly ScenePingManager _scenePings;
+        private readonly CollabChatManager _chat;
         private readonly ScenePresenceOverlay _sceneOverlay;
         private readonly HierarchyPresenceGui _hierarchyGui;
         private readonly VpmCompatibilityChecker _vpmChecker;
         private readonly VpmAutoInstaller _vpmInstaller;
         private readonly AssetSyncHandler _assetSync;
+        private readonly VrcAssetSyncHandler _vrcAssetSync;
+        private readonly SceneCheckpointManager _checkpoints;
         private readonly LocalRelayServerManager _localRelay;
+        private readonly TunnelManager _tunnel;
 
         private readonly Dictionary<string, PeerInfo> _peers = new Dictionary<string, PeerInfo>();
         private readonly List<JoinRequestPayload> _pendingJoinRequests = new List<JoinRequestPayload>();
@@ -65,6 +70,7 @@ namespace VRCCollab.Editor.Core
         private double _lastPingTime;
         private double _reconnectAtTime;
         private bool _isPausedForPlayOrBuild;
+        private bool _hasAutoCheckpointThisSession;
 
         public SessionStatus Status { get; private set; } = SessionStatus.Offline;
         public string RoomId { get; private set; } = "";
@@ -88,11 +94,16 @@ namespace VRCCollab.Editor.Core
         public IReadOnlyList<string> ActivityLog => _activityLog;
         public PresenceTracker Presence => _presenceTracker;
         public SoftLockManager SoftLocks => _softLocks;
+        public ScenePingManager ScenePings => _scenePings;
+        public CollabChatManager Chat => _chat;
         public NetIdRegistry Registry => _registry;
         public VpmCompatibilityChecker VpmChecker => _vpmChecker;
         public VpmAutoInstaller VpmInstaller => _vpmInstaller;
         public AssetSyncHandler AssetSync => _assetSync;
+        public VrcAssetSyncHandler VrcAssetSync => _vrcAssetSync;
+        public SceneCheckpointManager Checkpoints => _checkpoints;
         public LocalRelayServerManager LocalRelay => _localRelay;
+        public TunnelManager Tunnel => _tunnel;
 
         public event Action OnStateChanged;
 
@@ -113,7 +124,9 @@ namespace VRCCollab.Editor.Core
             _snapshotSerializer = new SceneSnapshotSerializer(_registry, _hierarchySync, _propertySync, _materialSync, AddLog);
             _presenceTracker = new PresenceTracker(_registry, SendPresence);
             _softLocks = new SoftLockManager(_registry, SendSoftLock, FocusOnPeerCamera, NotifyChanged);
-            _sceneOverlay = new ScenePresenceOverlay(_presenceTracker, _registry, _softLocks);
+            _scenePings = new ScenePingManager(_registry, SendScenePing, AddLog, NotifyChanged);
+            _chat = new CollabChatManager(_registry, SendChatMessagePayload, NotifyChanged);
+            _sceneOverlay = new ScenePresenceOverlay(_presenceTracker, _registry, _softLocks, _scenePings, () => IsConnected, () => PeerId);
             _hierarchyGui = new HierarchyPresenceGui(_presenceTracker, _softLocks);
             _vpmChecker = new VpmCompatibilityChecker();
             _vpmInstaller = new VpmAutoInstaller(AddLog, NotifyChanged);
@@ -127,7 +140,10 @@ namespace VRCCollab.Editor.Core
                         RequestSnapshotFromHost();
                 },
                 onProgressChanged: NotifyChanged);
+            _vrcAssetSync = new VrcAssetSyncHandler(AddLog);
+            _checkpoints = new SceneCheckpointManager(_snapshotSerializer, AddLog, NotifyChanged);
             _localRelay = new LocalRelayServerManager(AddLog, NotifyChanged);
+            _tunnel = new TunnelManager(AddLog, NotifyChanged);
 
             _ws.OnConnected += HandleWsConnected;
             _ws.OnDisconnected += HandleWsDisconnected;
@@ -251,6 +267,8 @@ namespace VRCCollab.Editor.Core
             _pendingJoinRequests.Clear();
             _presenceTracker.Clear();
             _softLocks.Clear();
+            _scenePings.Clear();
+            _chat.Clear();
             _pendingOpsDuringSnapshot.Clear();
             _snapshotSerializer.ResetIncoming();
             _transformSync.Clear();
@@ -259,6 +277,8 @@ namespace VRCCollab.Editor.Core
             _hierarchySync.ClearCache();
             _vpmChecker.Clear();
             _assetSync.Reset();
+            _vrcAssetSync.Clear();
+            _hasAutoCheckpointThisSession = false;
 
             CollabSettings.ClearSession();
             SceneView.RepaintAll();
@@ -416,6 +436,72 @@ namespace VRCCollab.Editor.Core
             sv.Repaint();
         }
 
+        // ---- Stage 4: 3D Pings, Chat, Checkpoints & Public Tunnel APIs ----
+
+        public void PingSelectionOrPivot(string customLabel = "")
+        {
+            if (!IsConnected) return;
+            _scenePings.PingCurrentSelectionOrPivot(PeerId, customLabel);
+        }
+
+        public bool SendChatMessage(string text, bool attachFocus = false)
+        {
+            if (!IsConnected) return false;
+            return _chat.SendMessage(text, attachFocus, PeerId);
+        }
+
+        public void FocusOnScenePosition(Vector3 worldPos, string targetNetId = "")
+        {
+            _scenePings.FocusOnPosition(worldPos, targetNetId);
+        }
+
+        public CheckpointMeta CreateCheckpoint(string label)
+        {
+            return _checkpoints.CreateCheckpoint(label, isAuto: false);
+        }
+
+        public bool RestoreCheckpoint(string checkpointId, bool showConfirmDialog = true)
+        {
+            bool restored = _checkpoints.RestoreCheckpoint(checkpointId, showConfirmDialog);
+            if (restored && IsConnected && IsHost)
+            {
+                // Push updated snapshot to all online guests so everyone stays in sync after Host rollback
+                foreach (var peer in _peers.Values)
+                {
+                    if (peer.online && peer.peerId != PeerId)
+                        SendSnapshotToGuest(peer.peerId);
+                }
+            }
+            return restored;
+        }
+
+        public void StartPublicTunnel()
+        {
+            int port = _localRelay.IsRunning ? _localRelay.RunningPort : CollabSettings.LocalRelayPort;
+            if (!_localRelay.IsRunning)
+            {
+                _localRelay.StartServer(port, CollabSettings.LocalRelayBindAll, (ok, err) =>
+                {
+                    if (!ok)
+                    {
+                        LastError = err;
+                        NotifyChanged();
+                        return;
+                    }
+                    _tunnel.StartTunnel(port);
+                });
+            }
+            else
+            {
+                _tunnel.StartTunnel(port);
+            }
+        }
+
+        public void StopPublicTunnel()
+        {
+            _tunnel.StopTunnel();
+        }
+
         // ---- Domain Reload & Lifecycle ----
 
         private void TryAutoResumeAfterReload()
@@ -480,7 +566,8 @@ namespace VRCCollab.Editor.Core
                 _registry.SaveToSessionState();
             }
             // Close socket cleanly without sending leave_room so relay triggers the 60s Domain Reload grace period!
-            // NOTE: Do NOT call _localRelay.StopServer() here — the sidecar stays alive across Domain Reloads!
+            // NOTE: Do NOT call _localRelay.StopServer() or _tunnel.StopTunnel() here — both stay alive across Domain Reloads!
+            _tunnel.Dispose();
             _localRelay.Dispose();
             _vpmInstaller.Dispose();
             _assetSync.Dispose();
@@ -490,6 +577,9 @@ namespace VRCCollab.Editor.Core
         private void OnEditorQuitting()
         {
             Disconnect(sendLeave: true);
+            if (_tunnel.IsRunning)
+                _tunnel.StopTunnel();
+            _tunnel.Dispose();
             if (_localRelay.IsRunning)
                 _localRelay.StopServer();
             _localRelay.Dispose();
@@ -528,6 +618,7 @@ namespace VRCCollab.Editor.Core
             if (!IsConnected || !CanEdit || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
                 return;
             _hierarchySync.OnObjectChangesPublished(ref stream);
+            _vrcAssetSync.OnObjectChangesPublished(ref stream);
         }
 
         private UndoPropertyModification[] OnUndoPostprocess(UndoPropertyModification[] modifications)
@@ -536,6 +627,7 @@ namespace VRCCollab.Editor.Core
             {
                 _transformSync.OnUndoPostprocess(modifications);
                 _propertySync.OnUndoPostprocess(modifications);
+                _vrcAssetSync.OnUndoPostprocess(modifications);
             }
             return modifications;
         }
@@ -546,6 +638,7 @@ namespace VRCCollab.Editor.Core
             _assetSync.PumpMainThread();
             _vpmInstaller.PumpMainThread();
             _localRelay.PumpMainThread();
+            _tunnel.PumpMainThread();
 
             double now = EditorApplication.timeSinceStartup;
 
@@ -581,8 +674,10 @@ namespace VRCCollab.Editor.Core
             {
                 _propertySync.Tick(now);
                 _materialSync.Tick(now);
+                _vrcAssetSync.Tick(now);
             }
             _presenceTracker.Tick(now, PeerId);
+            _scenePings.Tick(now);
         }
 
         // ---- WebSocket Handlers ----
@@ -763,6 +858,13 @@ namespace VRCCollab.Editor.Core
                         SendLocalVpmManifest(pj.peer.peerId);
                         _softLocks.RebroadcastLocalLocks(PeerId, CanEdit);
 
+                        // Host creates a safety checkpoint before first guest joins
+                        if (IsHost && CollabSettings.AutoCheckpointOnSync && !_hasAutoCheckpointThisSession && pj.peer.peerId != PeerId)
+                        {
+                            _hasAutoCheckpointThisSession = true;
+                            _checkpoints.CreateCheckpoint("Auto: Before guest joined", isAuto: true);
+                        }
+
                         // Host auto-syncs scoped avatar/scene assets to joining guests
                         if (IsHost && CollabSettings.AutoSyncAssetsOnJoin && pj.peer.peerId != PeerId)
                         {
@@ -871,6 +973,20 @@ namespace VRCCollab.Editor.Core
                 {
                     var sl = JsonUtility.FromJson<SoftLockPayload>(env.payload);
                     _softLocks.OnRemoteSoftLock(sl, env.senderId);
+                    break;
+                }
+
+                case MessageTypes.ScenePing:
+                {
+                    var ping = JsonUtility.FromJson<ScenePingPayload>(env.payload);
+                    _scenePings.OnRemotePing(ping, env.senderId);
+                    break;
+                }
+
+                case MessageTypes.ChatMessage:
+                {
+                    var msg = JsonUtility.FromJson<ChatMessagePayload>(env.payload);
+                    _chat.OnRemoteMessage(msg, env.senderId);
                     break;
                 }
 
@@ -1114,6 +1230,12 @@ namespace VRCCollab.Editor.Core
         {
             if (_snapshotSerializer.ReceiveChunk(chunk, out var snapshot, out long baseSeq))
             {
+                if (!IsHost && CollabSettings.AutoCheckpointOnSync && !_hasAutoCheckpointThisSession)
+                {
+                    _hasAutoCheckpointThisSession = true;
+                    _checkpoints.CreateCheckpoint("Auto: Before first remote sync", isAuto: true);
+                }
+
                 _snapshotSerializer.ApplySnapshot(snapshot);
                 if (baseSeq > LastSeq)
                 {
@@ -1236,6 +1358,18 @@ namespace VRCCollab.Editor.Core
             if (!IsConnected) return;
             if (payload != null && payload.locked && !CanEdit) return;
             SendEnvelope(Envelope.Create(MessageTypes.SoftLock, RoomId, PeerId, payload));
+        }
+
+        private void SendScenePing(ScenePingPayload payload)
+        {
+            if (!IsConnected || payload == null) return;
+            SendEnvelope(Envelope.Create(MessageTypes.ScenePing, RoomId, PeerId, payload));
+        }
+
+        private void SendChatMessagePayload(ChatMessagePayload payload)
+        {
+            if (!IsConnected || payload == null) return;
+            SendEnvelope(Envelope.Create(MessageTypes.ChatMessage, RoomId, PeerId, payload));
         }
 
         private void SendEnvelope(Envelope env)

@@ -55,7 +55,7 @@ namespace VRCCollab.Editor.Sync
             _incoming = null;
         }
 
-        public List<SnapshotChunkPayload> BuildSnapshotChunks(long currentSeq)
+        public SceneSnapshotPayload CaptureCurrentSceneSnapshot()
         {
             var scene = SceneManager.GetActiveScene();
             var snapshot = new SceneSnapshotPayload
@@ -84,6 +84,12 @@ namespace VRCCollab.Editor.Sync
                 }
             }
 
+            return snapshot;
+        }
+
+        public List<SnapshotChunkPayload> BuildSnapshotChunks(long currentSeq)
+        {
+            var snapshot = CaptureCurrentSceneSnapshot();
             string fullJson = JsonUtility.ToJson(snapshot);
             string snapId = "snap_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
@@ -184,7 +190,7 @@ namespace VRCCollab.Editor.Sync
             }
         }
 
-        public void ApplySnapshot(SceneSnapshotPayload snapshot)
+        public void ApplySnapshot(SceneSnapshotPayload snapshot, bool removeExtraObjects = false)
         {
             if (snapshot == null) return;
 
@@ -194,11 +200,36 @@ namespace VRCCollab.Editor.Sync
                 _registry.IndexActiveScene(clearExisting: false);
 
                 // Pass 1: Create / bind all GameObjects & Components (without applying cross-object refs yet)
+                var snapshotNetIds = removeExtraObjects ? new HashSet<string>(StringComparer.Ordinal) : null;
                 if (snapshot.objects != null)
                 {
                     for (int i = 0; i < snapshot.objects.Count; i++)
                     {
-                        _hierarchySync.ApplyRemoteGoCreate(snapshot.objects[i], applyComponentProps: false);
+                        var obj = snapshot.objects[i];
+                        if (snapshotNetIds != null && obj != null && !string.IsNullOrEmpty(obj.netId))
+                            snapshotNetIds.Add(obj.netId);
+                        _hierarchySync.ApplyRemoteGoCreate(obj, applyComponentProps: false);
+                    }
+
+                    // If restoring a checkpoint, remove scene objects that did not exist in the checkpoint
+                    if (removeExtraObjects)
+                    {
+                        var scene = SceneManager.GetActiveScene();
+                        if (scene.IsValid() && scene.isLoaded)
+                        {
+                            var toDestroy = new List<GameObject>();
+                            var roots = scene.GetRootGameObjects();
+                            for (int i = 0; i < roots.Length; i++)
+                                CollectUnmatchedObjects(roots[i], snapshotNetIds, toDestroy);
+
+                            // Destroy bottom-up (children first) to avoid destroying parents before checking
+                            for (int i = toDestroy.Count - 1; i >= 0; i--)
+                            {
+                                var extra = toDestroy[i];
+                                if (extra != null)
+                                    UnityEngine.Object.DestroyImmediate(extra);
+                            }
+                        }
                     }
 
                     // Pass 2: Now that ALL GameObjects & Components are registered in NetIdRegistry,
@@ -236,6 +267,17 @@ namespace VRCCollab.Editor.Sync
             }
 
             _log?.Invoke($"Applied scene snapshot: {snapshot.objects?.Count ?? 0} objects, {snapshot.materials?.Count ?? 0} materials.");
+        }
+
+        private void CollectUnmatchedObjects(GameObject go, HashSet<string> keepNetIds, List<GameObject> toDestroy)
+        {
+            if (go == null || NetIdRegistry.ShouldIgnore(go)) return;
+            var t = go.transform;
+            for (int i = 0; i < t.childCount; i++)
+                CollectUnmatchedObjects(t.GetChild(i).gameObject, keepNetIds, toDestroy);
+
+            if (!_registry.TryGetNetId(go, out string netId) || !keepNetIds.Contains(netId))
+                toDestroy.Add(go);
         }
     }
 }

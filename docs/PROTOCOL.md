@@ -1,7 +1,7 @@
 # VRCCollab Wire Protocol v1
 
 Transport: WebSocket (`/ws`), UTF-8 JSON text frames.
-Health check endpoint: `GET /healthz` -> `200 OK` JSON `{"status":"ok","version":"0.1.0","rooms":0,"peers":0}`.
+Health check endpoint: `GET /healthz` -> `200 OK` JSON `{"status":"ok","version":"0.3.0","rooms":0,"peers":0}`.
 
 Design constraint: Every message MUST deserialize natively with both Go `encoding/json` and Unity `UnityEngine.JsonUtility` (no arbitrary dictionaries or polymorphic JSON objects). Therefore, the outer `Envelope` carries `payload` as a JSON-encoded string, and all maps are represented as typed arrays of key/value entries.
 
@@ -618,5 +618,54 @@ Backward-compatible optional fields added to `soft_lock` (`seq = 0`, ephemeral b
   - `go:<netId>` for scene GameObjects
   - `asset:<assetGuid>` for Materials, AnimatorControllers, Clips, ExpressionsMenu/Parameters, Prefabs
 - Clients automatically release all locks owned by a peer upon `peer_left` or permission downgrade to `"viewer"`.
+
+---
+
+## 8. Stage 4 Extensions: 3D Scene Pings, Mini-Chat & TLS Invites
+
+Both `scene_ping` and `chat_message` are ephemeral presence-class broadcasts (`seq = 0`, not buffered in the mutation ring buffer) and are permitted for **Host**, **Editor**, and **Read-Only Viewer** peers. The relay enforces sender identity (`payload.peerId` must match authenticated peer if non-empty) and payload bounds.
+
+### 8.1 `scene_ping` (C -> S -> others)
+Drops an animated 3D beacon ("Look Here!") in all collaborators' Scene Views and adds a clickable `[Go]` camera-focus entry.
+
+```json
+{
+  "peerId": "p_abc123",
+  "displayName": "Alice",
+  "color": "#4EA1FF",
+  "position": [0.12, 1.48, -0.05],
+  "label": "Hair_Front_L",
+  "targetNetId": "go_7a8b9c"
+}
+```
+- `label`: optional, max `120` Unicode runes.
+- `targetNetId`: optional scene `netId` so recipients can ping/focus the object directly.
+
+### 8.2 `chat_message` (C -> S -> others)
+Lightweight room chat with an optional pinned 3D scene location/object jump link.
+
+```json
+{
+  "peerId": "p_abc123",
+  "displayName": "Alice",
+  "color": "#4EA1FF",
+  "text": "Check the PhysBone collider on the left ear!",
+  "hasFocusPos": true,
+  "focusPos": [0.15, 1.62, 0.02],
+  "focusNetId": "go_3f4e5d",
+  "focusLabel": "Ear_L"
+}
+```
+- `text`: required, `1..1000` Unicode runes after trimming.
+- `hasFocusPos`: when `true`, UI renders a `[Go]` button that frames `focusPos` (or `focusNetId`) in Scene View.
+
+### 8.3 Invite Link Schemes
+
+| Scheme | Transport | Example |
+|---|---|---|
+| `vrccollab://` | Plain WebSocket (`ws://`) | `vrccollab://192.168.1.50:8765/VRC-7K9P-2X` |
+| `vrccollabs://` | TLS WebSocket (`wss://`) | `vrccollabs://example.trycloudflare.com/VRC-7K9P-2X` |
+| `vrccollab+wss://` | TLS WebSocket (`wss://`, alias) | `vrccollab+wss://collab.example.com/VRC-7K9P-2X` |
+
 
 

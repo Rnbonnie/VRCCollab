@@ -33,6 +33,8 @@ const (
 	Error                 = "error"
 	PresenceUpdate        = "presence_update"
 	SoftLock              = "soft_lock"
+	ScenePing             = "scene_ping"
+	ChatMessage           = "chat_message"
 	SnapshotRequest       = "snapshot_request"
 	SnapshotChunk         = "snapshot_chunk"
 	VpmManifest           = "vpm_manifest"
@@ -68,7 +70,9 @@ func IsControl(t string) bool {
 	return false
 }
 
-func IsPresence(t string) bool { return t == PresenceUpdate || t == SoftLock }
+func IsPresence(t string) bool {
+	return t == PresenceUpdate || t == SoftLock || t == ScenePing || t == ChatMessage
+}
 func IsSnapshot(t string) bool { return t == SnapshotRequest || t == SnapshotChunk }
 func IsRoutedSync(t string) bool {
 	switch t {
@@ -255,6 +259,26 @@ type SoftLockPayload struct {
 	TargetLabel  string `json:"targetLabel,omitempty"`
 	Locked       bool   `json:"locked"`
 	ExplicitLock bool   `json:"explicitLock,omitempty"`
+}
+
+type ScenePingPayload struct {
+	PeerID      string     `json:"peerId"`
+	DisplayName string     `json:"displayName"`
+	Color       string     `json:"color"`
+	Position    [3]float64 `json:"position"`
+	Label       string     `json:"label,omitempty"`
+	TargetNetID string     `json:"targetNetId,omitempty"`
+}
+
+type ChatMessagePayload struct {
+	PeerID      string     `json:"peerId"`
+	DisplayName string     `json:"displayName"`
+	Color       string     `json:"color"`
+	Text        string     `json:"text"`
+	HasFocusPos bool       `json:"hasFocusPos,omitempty"`
+	FocusPos    [3]float64 `json:"focusPos,omitempty"`
+	FocusNetID  string     `json:"focusNetId,omitempty"`
+	FocusLabel  string     `json:"focusLabel,omitempty"`
 }
 
 type SnapshotRequestPayload struct {

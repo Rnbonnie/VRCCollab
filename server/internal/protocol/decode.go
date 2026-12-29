@@ -40,6 +40,10 @@ func DecodeClient(data []byte) (Envelope, any, bool) {
 		dto = new(PresenceUpdatePayload)
 	case SoftLock:
 		dto = new(SoftLockPayload)
+	case ScenePing:
+		dto = new(ScenePingPayload)
+	case ChatMessage:
+		dto = new(ChatMessagePayload)
 	case SnapshotRequest:
 		dto = new(SnapshotRequestPayload)
 	case SnapshotChunk:

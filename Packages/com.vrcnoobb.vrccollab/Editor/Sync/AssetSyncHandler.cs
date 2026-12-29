@@ -32,13 +32,27 @@ namespace VRCCollab.Editor.Sync
         public float Fraction => FilesTotal > 0 ? Mathf.Clamp01((float)FilesDone / FilesTotal) : 0f;
     }
 
+    public sealed class AssetConflictEntry
+    {
+        public string Id = "";
+        public string AssetPath = "";
+        public string LocalBackupPath = "";
+        public string DetectedAt = "";
+        public AssetEntryDto RemoteEntry;
+        public string WsUrl = "";
+        public string RoomId = "";
+        public string PeerId = "";
+        public string ResumeToken = "";
+    }
+
     /// <summary>
-    /// Stage 2 Content-Addressed Asset Sync engine:
+    /// Stage 2/4 Content-Addressed Asset Sync engine:
     /// - Discovers dependencies for the Active Scene or a specific Avatar Root GameObject
     /// - Filters strictly through AssetSecurityPolicy (no .cs/.dll/.exe)
     /// - Preserves exact Unity GUIDs by syncing .meta files alongside every asset
     /// - Streams missing blobs via relay HTTP store with 4-way concurrency and SHA-256 verification
     /// - Watches live local asset imports (new/modified textures, mats, FBX, anims) without echo loops
+    /// - Guards locally dirty assets against silent overwrite with non-destructive conflict resolution
     /// </summary>
     public sealed class AssetSyncHandler : IDisposable
     {
@@ -74,6 +88,7 @@ namespace VRCCollab.Editor.Sync
         private readonly Dictionary<string, AssetEntryDto> _pendingMetaByHash = new Dictionary<string, AssetEntryDto>(256);
         private readonly Dictionary<string, AssetEntryDto> _activeManifestEntries = new Dictionary<string, AssetEntryDto>(256);
         private readonly HashSet<string> _recentlyWrittenHashes = new HashSet<string>();
+        private readonly List<AssetConflictEntry> _conflicts = new List<AssetConflictEntry>(8);
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new ConcurrentQueue<Action>();
 
         private IncomingManifestAssembly _incomingManifest;
@@ -84,6 +99,7 @@ namespace VRCCollab.Editor.Sync
         public AssetSyncScopeMode ScopeMode { get; set; } = AssetSyncScopeMode.ActiveScene;
         public GameObject ScopedAvatarRoot { get; set; }
         public AssetTransferProgress Progress { get; } = new AssetTransferProgress();
+        public IReadOnlyList<AssetConflictEntry> Conflicts => _conflicts;
         public int LastScannedAssetCount { get; private set; }
         public int LastBlockedAssetCount { get; private set; }
 
@@ -112,6 +128,7 @@ namespace VRCCollab.Editor.Sync
             _activeManifestEntries.Clear();
             _hashToLocalFile.Clear();
             _recentlyWrittenHashes.Clear();
+            _conflicts.Clear();
             Progress.IsActive = false;
             Progress.Label = "";
             Progress.FilesDone = 0;
@@ -736,7 +753,7 @@ namespace VRCCollab.Editor.Sync
             }
         }
 
-        public void ApplyRemoteAssetUpdated(AssetUpdatedPayload payload, string wsUrl, string roomId, string peerId, string resumeToken)
+        public void ApplyRemoteAssetUpdated(AssetUpdatedPayload payload, string wsUrl, string roomId, string peerId, string resumeToken, bool forceOverwrite = false)
         {
             if (payload?.entry == null) return;
             var entry = payload.entry;
@@ -755,6 +772,77 @@ namespace VRCCollab.Editor.Sync
             bool metaMatches = File.Exists(metaPath) && GetOrComputeSha256(metaPath, out _) == entry.metaSha256;
             if (assetMatches && metaMatches) return;
 
+            // Stage 4 Conflict Guard: if the local asset currently has unsaved dirty edits in Unity,
+            // do NOT silently overwrite it — save a safety copy and let the user choose Keep Remote / Keep Local!
+            if (!forceOverwrite && File.Exists(fullPath) && VrcAssetSyncHandler.IsAssetOrSubAssetDirty(entry.path))
+            {
+                string backupPath = SaveConflictBackupCopy(fullPath, entry.path);
+                RecordConflict(entry, backupPath, wsUrl, roomId, peerId, resumeToken);
+                return;
+            }
+
+            DownloadAndImportSingleAsset(entry, fullPath, metaPath, assetMatches, metaMatches, wsUrl, roomId, peerId, resumeToken);
+        }
+
+        public void ResolveConflictKeepRemote(string conflictId)
+        {
+            var c = RemoveConflictById(conflictId);
+            if (c == null || c.RemoteEntry == null) return;
+
+            if (!AssetSecurityPolicy.TryResolveAbsolutePath(c.RemoteEntry.path, out string fullPath))
+                return;
+            string metaPath = fullPath + ".meta";
+            DownloadAndImportSingleAsset(c.RemoteEntry, fullPath, metaPath, false, false, c.WsUrl, c.RoomId, c.PeerId, c.ResumeToken);
+            _log?.Invoke($"[Conflict] Kept Remote version of {c.AssetPath}.");
+            _onProgressChanged?.Invoke();
+        }
+
+        public void ResolveConflictKeepLocal(string conflictId)
+        {
+            var c = RemoveConflictById(conflictId);
+            if (c == null) return;
+
+            var main = AssetDatabase.LoadMainAssetAtPath(c.AssetPath);
+            if (main != null)
+            {
+                try { AssetDatabase.SaveAssetIfDirty(main); } catch { }
+            }
+
+            var localEntry = BuildAssetEntry(c.AssetPath);
+            if (localEntry != null && AssetSecurityPolicy.TryResolveAbsolutePath(localEntry.path, out string fullPath))
+            {
+                string metaPath = fullPath + ".meta";
+                string httpBase = CollabBlobClient.DeriveHttpBaseUrl(c.WsUrl);
+                var ct = _cts.Token;
+                Task.Run(async () =>
+                {
+                    var r1 = await _blobClient.UploadFileAsync(httpBase, c.RoomId, c.PeerId, c.ResumeToken, localEntry.metaSha256, metaPath, ct).ConfigureAwait(false);
+                    var r2 = await _blobClient.UploadFileAsync(httpBase, c.RoomId, c.PeerId, c.ResumeToken, localEntry.sha256, fullPath, ct).ConfigureAwait(false);
+                    if (r1.ok && r2.ok)
+                    {
+                        _mainThreadQueue.Enqueue(() =>
+                        {
+                            _sendMutation?.Invoke(MessageTypes.AssetUpdated, new AssetUpdatedPayload { entry = localEntry });
+                            _log?.Invoke($"[Conflict] Kept Local version and pushed {localEntry.path} to peers.");
+                        });
+                    }
+                }, ct);
+            }
+
+            _onProgressChanged?.Invoke();
+        }
+
+        private void DownloadAndImportSingleAsset(
+            AssetEntryDto entry,
+            string fullPath,
+            string metaPath,
+            bool assetMatches,
+            bool metaMatches,
+            string wsUrl,
+            string roomId,
+            string peerId,
+            string resumeToken)
+        {
             string httpBase = CollabBlobClient.DeriveHttpBaseUrl(wsUrl);
             var ct = _cts.Token;
 
@@ -785,6 +873,63 @@ namespace VRCCollab.Editor.Sync
                     SceneView.RepaintAll();
                 });
             }, ct);
+        }
+
+        private void RecordConflict(AssetEntryDto entry, string backupPath, string wsUrl, string roomId, string peerId, string resumeToken)
+        {
+            for (int i = _conflicts.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_conflicts[i].AssetPath, entry.path, StringComparison.OrdinalIgnoreCase))
+                    _conflicts.RemoveAt(i);
+            }
+
+            _conflicts.Add(new AssetConflictEntry
+            {
+                Id = "cf_" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                AssetPath = entry.path,
+                LocalBackupPath = backupPath,
+                DetectedAt = DateTime.Now.ToString("HH:mm:ss"),
+                RemoteEntry = entry,
+                WsUrl = wsUrl ?? "",
+                RoomId = roomId ?? "",
+                PeerId = peerId ?? "",
+                ResumeToken = resumeToken ?? ""
+            });
+
+            _log?.Invoke($"[Conflict] Remote update arrived for locally modified '{entry.path}'. Resolve in VRCCollab Window (Keep Remote / Keep Local).");
+            _onProgressChanged?.Invoke();
+        }
+
+        private AssetConflictEntry RemoveConflictById(string conflictId)
+        {
+            for (int i = 0; i < _conflicts.Count; i++)
+            {
+                if (_conflicts[i].Id == conflictId)
+                {
+                    var item = _conflicts[i];
+                    _conflicts.RemoveAt(i);
+                    return item;
+                }
+            }
+            return null;
+        }
+
+        private static string SaveConflictBackupCopy(string sourceFullPath, string assetPath)
+        {
+            try
+            {
+                string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+                string dir = Path.Combine(projectRoot, "Library", "VRCCollabCheckpoints", "conflicts");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string fileName = DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Path.GetFileName(assetPath);
+                string dest = Path.Combine(dir, fileName);
+                File.Copy(sourceFullPath, dest, overwrite: true);
+                return dest;
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         public void ApplyRemoteAssetDeleted(AssetDeletedPayload payload)

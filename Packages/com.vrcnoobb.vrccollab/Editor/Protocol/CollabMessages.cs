@@ -32,9 +32,11 @@ namespace VRCCollab.Editor.Protocol
         public const string Pong = "pong";
         public const string Error = "error";
 
-        // Presence (Ephemeral)
+        // Presence & Communication (Ephemeral)
         public const string PresenceUpdate = "presence_update";
         public const string SoftLock = "soft_lock";
+        public const string ScenePing = "scene_ping";
+        public const string ChatMessage = "chat_message";
 
         // Snapshot (Unicast)
         public const string SnapshotRequest = "snapshot_request";
@@ -309,6 +311,30 @@ namespace VRCCollab.Editor.Protocol
         public string targetLabel = "";
         public bool locked;
         public bool explicitLock;
+    }
+
+    [Serializable]
+    public class ScenePingPayload
+    {
+        public string peerId = "";
+        public string displayName = "";
+        public string color = "#4EA1FF";
+        public float[] position = new float[3];
+        public string label = "";
+        public string targetNetId = "";
+    }
+
+    [Serializable]
+    public class ChatMessagePayload
+    {
+        public string peerId = "";
+        public string displayName = "";
+        public string color = "#4EA1FF";
+        public string text = "";
+        public bool hasFocusPos;
+        public float[] focusPos = new float[3];
+        public string focusNetId = "";
+        public string focusLabel = "";
     }
 
     [Serializable]

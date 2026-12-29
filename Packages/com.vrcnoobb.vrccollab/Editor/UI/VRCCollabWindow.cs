@@ -12,15 +12,21 @@ namespace VRCCollab.Editor.UI
     public sealed class VRCCollabWindow : EditorWindow
     {
         private string _joinCodeInput = "";
+        private string _chatInput = "";
+        private bool _chatAttachFocus;
+        private string _checkpointLabelInput = "";
         private Vector2 _scrollPos;
         private Vector2 _vpmScrollPos;
+        private Vector2 _chatScrollPos;
         private Vector2 _logScrollPos;
         private Vector2 _serverLogScrollPos;
         private bool _showLocalServer = true;
         private bool _showServerLogs;
         private bool _showVpmIssues = true;
+        private bool _showChatAndPings = true;
         private bool _showSoftLocks = true;
         private bool _showAssetSync = true;
+        private bool _showCheckpoints;
         private bool _showSyncOptions = true;
         private bool _showActivityLog = true;
         private int _selectedInviteEndpointIdx;
@@ -72,6 +78,8 @@ namespace VRCCollab.Editor.UI
                 DrawConnectionSetup(session);
                 EditorGUILayout.Space(6);
                 DrawLocalServerPanel(session);
+                EditorGUILayout.Space(6);
+                DrawCheckpointsPanel(session);
             }
             else if (session.Status == SessionStatus.WaitingApproval)
             {
@@ -87,12 +95,21 @@ namespace VRCCollab.Editor.UI
                 }
                 EditorGUILayout.Space(6);
                 DrawVpmCompatibilityPanel(session);
+                if (session.AssetSync.Conflicts.Count > 0)
+                {
+                    DrawAssetConflictsPanel(session);
+                    EditorGUILayout.Space(6);
+                }
                 DrawPeersPanel(session);
+                EditorGUILayout.Space(6);
+                DrawChatAndPingsPanel(session);
                 EditorGUILayout.Space(6);
                 DrawSoftLocksPanel(session);
                 EditorGUILayout.Space(6);
                 DrawAssetSyncPanel(session);
-                if (session.LocalRelay.IsRunning)
+                EditorGUILayout.Space(6);
+                DrawCheckpointsPanel(session);
+                if (session.LocalRelay.IsRunning || session.Tunnel.IsRunning)
                 {
                     EditorGUILayout.Space(6);
                     DrawLocalServerPanel(session);
@@ -246,7 +263,7 @@ namespace VRCCollab.Editor.UI
                 session.JoinRoom(_joinCodeInput);
             }
             EditorGUILayout.EndHorizontal();
-            EditorGUILayout.LabelField("Accepts VRC-XXXX-XX or vrccollab://ip:port/VRC-XXXX-XX", EditorStyles.miniLabel);
+            EditorGUILayout.LabelField("Accepts VRC-XXXX-XX, vrccollab://ip:port/..., or vrccollabs://host/...", EditorStyles.miniLabel);
 
             EditorGUILayout.EndVertical();
         }
@@ -254,9 +271,12 @@ namespace VRCCollab.Editor.UI
         private void DrawLocalServerPanel(CollabSession session)
         {
             var relay = session.LocalRelay;
+            var tunnel = session.Tunnel;
             string header = relay.IsRunning
-                ? $"Built-in Local Relay Server (RUNNING :{relay.RunningPort})"
-                : "Built-in Local Relay Server (Stopped)";
+                ? (tunnel.IsRunning
+                    ? $"Built-in Relay (:{relay.RunningPort}) + Public Tunnel"
+                    : $"Built-in Local Relay Server (RUNNING :{relay.RunningPort})")
+                : "Built-in Local Relay Server & Internet Tunnel";
 
             _showLocalServer = EditorGUILayout.Foldout(_showLocalServer, header, true, EditorStyles.foldoutHeader);
             if (!_showLocalServer) return;
@@ -300,6 +320,8 @@ namespace VRCCollab.Editor.UI
                 GUI.backgroundColor = new Color(0.95f, 0.45f, 0.45f);
                 if (GUILayout.Button("Stop Server", GUILayout.Height(22)))
                 {
+                    if (tunnel.IsRunning)
+                        tunnel.StopTunnel();
                     relay.StopServer();
                 }
                 GUI.backgroundColor = prevBg;
@@ -329,6 +351,93 @@ namespace VRCCollab.Editor.UI
             {
                 EditorGUILayout.HelpBox(relay.LastError, MessageType.Warning);
             }
+
+            // Stage 4: Built-in 1-click Internet Tunnel (Cloudflare Quick Tunnel, no port forwarding)
+            EditorGUILayout.Space(6);
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            GUILayout.Label("Public Internet Tunnel (No Port Forwarding)", EditorStyles.miniBoldLabel);
+
+            if (tunnel.IsRunning && !string.IsNullOrEmpty(tunnel.PublicHost))
+            {
+                var prevColor = GUI.contentColor;
+                GUI.contentColor = new Color(0.35f, 0.85f, 0.45f);
+                GUILayout.Label($"● LIVE: {tunnel.PublicHost}", EditorStyles.miniBoldLabel);
+                GUI.contentColor = prevColor;
+
+                if (session.IsConnected && !string.IsNullOrEmpty(session.RoomId))
+                {
+                    string publicInvite = LocalRelayServerManager.BuildInviteString(tunnel.PublicWsUrl, session.RoomId);
+                    EditorGUILayout.BeginHorizontal();
+                    EditorGUILayout.SelectableLabel(publicInvite, EditorStyles.textField, GUILayout.Height(19));
+                    if (GUILayout.Button("Copy", GUILayout.Width(52), GUILayout.Height(19)))
+                    {
+                        EditorGUIUtility.systemCopyBuffer = publicInvite;
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+            }
+            else if (tunnel.IsStarting)
+            {
+                GUILayout.Label("Starting Cloudflare Quick Tunnel (obtaining HTTPS/WSS URL)...", EditorStyles.wordWrappedMiniLabel);
+            }
+            else
+            {
+                string cfStatus = !string.IsNullOrEmpty(tunnel.ResolvedBinaryPath)
+                    ? $"Ready ({Path.GetFileName(tunnel.ResolvedBinaryPath)}). Share over Internet without router setup."
+                    : "Download cloudflared (1 click) to share your room over the Internet without port forwarding.";
+                GUILayout.Label(cfStatus, EditorStyles.wordWrappedMiniLabel);
+            }
+
+            EditorGUILayout.BeginHorizontal();
+            if (!tunnel.IsRunning)
+            {
+                using (new EditorGUI.DisabledScope(tunnel.IsStarting || tunnel.IsDownloading || string.IsNullOrEmpty(tunnel.ResolvedBinaryPath)))
+                {
+                    var prevBg = GUI.backgroundColor;
+                    GUI.backgroundColor = new Color(0.35f, 0.72f, 0.98f);
+                    if (GUILayout.Button(tunnel.IsStarting ? "Starting Tunnel..." : "Start Public Tunnel", GUILayout.Height(22)))
+                    {
+                        session.StartPublicTunnel();
+                    }
+                    GUI.backgroundColor = prevBg;
+                }
+            }
+            else
+            {
+                var prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.95f, 0.55f, 0.35f);
+                if (GUILayout.Button("Stop Tunnel", GUILayout.Height(22)))
+                {
+                    session.StopPublicTunnel();
+                }
+                GUI.backgroundColor = prevBg;
+            }
+
+            if (GUILayout.Button("Browse...", GUILayout.Width(72), GUILayout.Height(22)))
+            {
+                string ext = Application.platform == RuntimePlatform.WindowsEditor ? "exe" : "";
+                string picked = EditorUtility.OpenFilePanel("Select cloudflared binary", "", ext);
+                if (!string.IsNullOrEmpty(picked))
+                {
+                    CollabSettings.CloudflaredBinaryPath = picked;
+                    tunnel.RefreshBinaryPath();
+                }
+            }
+
+            using (new EditorGUI.DisabledScope(tunnel.IsDownloading))
+            {
+                if (GUILayout.Button(tunnel.IsDownloading ? "..." : "Download", GUILayout.Width(72), GUILayout.Height(22)))
+                {
+                    tunnel.DownloadCloudflared();
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            if (!string.IsNullOrEmpty(tunnel.LastError))
+            {
+                EditorGUILayout.HelpBox(tunnel.LastError, MessageType.Warning);
+            }
+            EditorGUILayout.EndVertical();
 
             if (relay.ServerLogs.Count > 0)
             {
@@ -480,7 +589,19 @@ namespace VRCCollab.Editor.UI
             if (session.LocalRelay.IsRunning)
             {
                 if (_cachedEndpoints == null)
-                    _cachedEndpoints = session.LocalRelay.GetShareableEndpoints();
+                {
+                    _cachedEndpoints = new List<NetworkEndpointInfo>();
+                    if (session.Tunnel.IsRunning && !string.IsNullOrEmpty(session.Tunnel.PublicWsUrl))
+                    {
+                        _cachedEndpoints.Add(new NetworkEndpointInfo
+                        {
+                            Label = "Internet Tunnel",
+                            IpAddress = session.Tunnel.PublicHost,
+                            WsUrl = session.Tunnel.PublicWsUrl
+                        });
+                    }
+                    _cachedEndpoints.AddRange(session.LocalRelay.GetShareableEndpoints());
+                }
 
                 if (_cachedEndpoints.Count > 0)
                 {
@@ -805,6 +926,227 @@ namespace VRCCollab.Editor.UI
             EditorGUILayout.EndVertical();
         }
 
+        private static void DrawAssetConflictsPanel(CollabSession session)
+        {
+            var conflicts = session.AssetSync.Conflicts;
+            if (conflicts.Count == 0) return;
+
+            var prevBg = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(1f, 0.72f, 0.35f, 0.55f);
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            GUI.backgroundColor = prevBg;
+
+            GUILayout.Label($"Asset Conflicts Protected ({conflicts.Count})", EditorStyles.boldLabel);
+            GUILayout.Label("Remote changes arrived for locally modified files. Safety backups were saved in Library/VRCCollabCheckpoints/conflicts/.", EditorStyles.wordWrappedMiniLabel);
+
+            string keepRemoteId = null;
+            string keepLocalId = null;
+            for (int i = 0; i < conflicts.Count; i++)
+            {
+                var c = conflicts[i];
+                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                GUILayout.Label($"{c.AssetPath}  ({c.DetectedAt})", EditorStyles.miniBoldLabel);
+
+                EditorGUILayout.BeginHorizontal();
+                var bg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.45f, 0.78f, 1f);
+                if (GUILayout.Button("Keep Remote", EditorStyles.miniButton, GUILayout.Height(20)))
+                    keepRemoteId = c.Id;
+
+                GUI.backgroundColor = new Color(0.4f, 0.85f, 0.45f);
+                if (GUILayout.Button("Keep Local & Push", EditorStyles.miniButton, GUILayout.Height(20)))
+                    keepLocalId = c.Id;
+                GUI.backgroundColor = bg;
+
+                if (!string.IsNullOrEmpty(c.LocalBackupPath) && File.Exists(c.LocalBackupPath))
+                {
+                    if (GUILayout.Button("Backup", EditorStyles.miniButton, GUILayout.Width(54), GUILayout.Height(20)))
+                        EditorUtility.RevealInFinder(c.LocalBackupPath);
+                }
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.EndVertical();
+            }
+
+            if (!string.IsNullOrEmpty(keepRemoteId))
+                session.AssetSync.ResolveConflictKeepRemote(keepRemoteId);
+            else if (!string.IsNullOrEmpty(keepLocalId))
+                session.AssetSync.ResolveConflictKeepLocal(keepLocalId);
+
+            EditorGUILayout.EndVertical();
+        }
+
+        private void DrawChatAndPingsPanel(CollabSession session)
+        {
+            var chat = session.Chat;
+            var pings = session.ScenePings;
+            int unread = chat.UnreadCount;
+            string header = unread > 0
+                ? $"Chat & 3D Pings ({unread} unread)"
+                : $"Chat & 3D Pings ({chat.Messages.Count})";
+
+            bool nextShow = EditorGUILayout.Foldout(_showChatAndPings, header, true, EditorStyles.foldoutHeader);
+            if (nextShow != _showChatAndPings)
+            {
+                _showChatAndPings = nextShow;
+                if (_showChatAndPings) chat.MarkRead();
+            }
+            if (!_showChatAndPings) return;
+
+            if (unread > 0) chat.MarkRead();
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            // 3D Ping controls
+            EditorGUILayout.BeginHorizontal();
+            var prevBg = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(0.38f, 0.82f, 0.95f);
+            string selLabel = Selection.activeGameObject != null ? Selection.activeGameObject.name : "Scene Pivot";
+            if (GUILayout.Button($"Ping 3D ({selLabel})", GUILayout.Height(22)))
+            {
+                session.PingSelectionOrPivot();
+            }
+            GUI.backgroundColor = prevBg;
+            EditorGUILayout.EndHorizontal();
+            GUILayout.Label("Tip: Alt + Middle-Click anywhere in Scene View to drop a 3D ping.", EditorStyles.miniLabel);
+
+            // Recent 3D pings with [Go] camera focus button
+            if (pings.RecentPings.Count > 0)
+            {
+                EditorGUILayout.Space(2);
+                int showCount = Mathf.Min(3, pings.RecentPings.Count);
+                for (int i = 0; i < showCount; i++)
+                {
+                    var p = pings.RecentPings[i];
+                    EditorGUILayout.BeginHorizontal();
+                    var prev = GUI.contentColor;
+                    GUI.contentColor = Color.Lerp(p.Color, Color.white, 0.4f);
+                    GUILayout.Label($"[{p.TimeStamp}] {p.DisplayName}: {p.Label}", EditorStyles.miniLabel, GUILayout.ExpandWidth(true));
+                    GUI.contentColor = prev;
+                    if (GUILayout.Button("Go", EditorStyles.miniButton, GUILayout.Width(32)))
+                    {
+                        session.FocusOnScenePosition(p.Position, p.TargetNetId);
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+            }
+
+            EditorGUILayout.Space(4);
+
+            // Scrollable chat messages
+            if (chat.Messages.Count > 0)
+            {
+                float chatH = Mathf.Min(130f, Mathf.Max(54f, chat.Messages.Count * 22f + 10f));
+                _chatScrollPos = EditorGUILayout.BeginScrollView(_chatScrollPos, GUILayout.Height(chatH));
+                for (int i = 0; i < chat.Messages.Count; i++)
+                {
+                    var m = chat.Messages[i];
+                    EditorGUILayout.BeginHorizontal();
+                    var prev = GUI.contentColor;
+                    GUI.contentColor = Color.Lerp(m.Color, Color.white, 0.45f);
+                    GUILayout.Label($"[{m.TimeStamp}] {m.DisplayName}:", EditorStyles.miniBoldLabel, GUILayout.ExpandWidth(false));
+                    GUI.contentColor = prev;
+                    GUILayout.Label(m.Text, EditorStyles.wordWrappedMiniLabel, GUILayout.ExpandWidth(true));
+                    if (m.HasFocusPos)
+                    {
+                        string goTip = string.IsNullOrEmpty(m.FocusLabel) ? "Go" : m.FocusLabel;
+                        if (GUILayout.Button(new GUIContent("Go", $"Focus camera on {goTip}"), EditorStyles.miniButton, GUILayout.Width(30)))
+                        {
+                            session.FocusOnScenePosition(m.FocusPos, m.FocusNetId);
+                        }
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+                EditorGUILayout.EndScrollView();
+            }
+            else
+            {
+                GUILayout.Label("No chat messages yet. Say hi or pin a 3D spot for your team!", EditorStyles.wordWrappedMiniLabel);
+            }
+
+            // Input bar with Enter-to-send support
+            EditorGUILayout.BeginHorizontal();
+            GUI.SetNextControlName("VRCCollabChatInput");
+            _chatInput = EditorGUILayout.TextField(_chatInput);
+            _chatAttachFocus = GUILayout.Toggle(_chatAttachFocus, new GUIContent("Pin", "Attach selected object / Scene View pivot to this message"), "Button", GUILayout.Width(36), GUILayout.Height(19));
+
+            bool enterPressed = Event.current.type == EventType.KeyDown
+                && (Event.current.keyCode == KeyCode.Return || Event.current.keyCode == KeyCode.KeypadEnter)
+                && GUI.GetNameOfFocusedControl() == "VRCCollabChatInput";
+
+            if (GUILayout.Button("Send", GUILayout.Width(48), GUILayout.Height(19)) || enterPressed)
+            {
+                if (session.SendChatMessage(_chatInput, _chatAttachFocus))
+                {
+                    _chatInput = "";
+                    _chatScrollPos.y = float.MaxValue;
+                    GUI.FocusControl(null);
+                    if (enterPressed) Event.current.Use();
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.EndVertical();
+        }
+
+        private void DrawCheckpointsPanel(CollabSession session)
+        {
+            var cp = session.Checkpoints;
+            int count = cp.Checkpoints.Count;
+            string header = count > 0
+                ? $"Scene Checkpoints ({count} saved in Library/)"
+                : "Scene Checkpoints (1-Click Safe Rollback)";
+
+            _showCheckpoints = EditorGUILayout.Foldout(_showCheckpoints, header, true, EditorStyles.foldoutHeader);
+            if (!_showCheckpoints) return;
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            EditorGUILayout.BeginHorizontal();
+            _checkpointLabelInput = EditorGUILayout.TextField(_checkpointLabelInput);
+            var prevBg = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(0.42f, 0.80f, 0.52f);
+            if (GUILayout.Button("Save", GUILayout.Width(56), GUILayout.Height(19)))
+            {
+                session.CreateCheckpoint(string.IsNullOrWhiteSpace(_checkpointLabelInput) ? "Manual Checkpoint" : _checkpointLabelInput);
+                _checkpointLabelInput = "";
+            }
+            GUI.backgroundColor = prevBg;
+            if (GUILayout.Button("Folder", GUILayout.Width(52), GUILayout.Height(19)))
+            {
+                cp.RevealInFileManager();
+            }
+            EditorGUILayout.EndHorizontal();
+
+            GUILayout.Label("Stored gzipped in Library/VRCCollabCheckpoints/ (never touches Assets/ or Git).", EditorStyles.wordWrappedMiniLabel);
+
+            if (count > 0)
+            {
+                EditorGUILayout.Space(4);
+                string restoreId = null;
+                string deleteId = null;
+                for (int i = 0; i < count; i++)
+                {
+                    var item = cp.Checkpoints[i];
+                    EditorGUILayout.BeginHorizontal();
+                    string tag = item.isAuto ? "[Auto] " : "";
+                    string info = $"{tag}{item.label}  ({item.createdLocal} · {item.objectCount} obj · {AssetSyncHandler.FormatBytes(item.compressedBytes)})";
+                    GUILayout.Label(info, EditorStyles.wordWrappedMiniLabel, GUILayout.ExpandWidth(true));
+                    if (GUILayout.Button("Restore", EditorStyles.miniButton, GUILayout.Width(54)))
+                        restoreId = item.id;
+                    if (GUILayout.Button("X", EditorStyles.miniButton, GUILayout.Width(22)))
+                        deleteId = item.id;
+                    EditorGUILayout.EndHorizontal();
+                }
+
+                if (!string.IsNullOrEmpty(restoreId))
+                    session.RestoreCheckpoint(restoreId, showConfirmDialog: true);
+                else if (!string.IsNullOrEmpty(deleteId))
+                    cp.DeleteCheckpoint(deleteId);
+            }
+
+            EditorGUILayout.EndVertical();
+        }
+
         private void DrawSyncOptions(CollabSession session)
         {
             _showSyncOptions = EditorGUILayout.Foldout(_showSyncOptions, "Sync Settings (VRChat / lilToon / Poiyomi)", true, EditorStyles.foldoutHeader);
@@ -824,6 +1166,8 @@ namespace VRCCollab.Editor.UI
                 EditorGUI.indentLevel--;
             }
 
+            CollabSettings.AutoSyncVrcAssets = EditorGUILayout.ToggleLeft("Auto-Sync VRChat Animators / Menus / Params", CollabSettings.AutoSyncVrcAssets);
+            CollabSettings.AutoCheckpointOnSync = EditorGUILayout.ToggleLeft("Auto-Checkpoint Before Remote Sync (Library/)", CollabSettings.AutoCheckpointOnSync);
             CollabSettings.ShowSceneGizmos = EditorGUILayout.ToggleLeft("Show Peer Cameras & Selection Gizmos", CollabSettings.ShowSceneGizmos);
             CollabSettings.ShowHierarchyBadges = EditorGUILayout.ToggleLeft("Show Hierarchy Selection & Lock Pills", CollabSettings.ShowHierarchyBadges);
             CollabSettings.AutoSoftLockOnSelect = EditorGUILayout.ToggleLeft("Auto Soft-Lock Selected Object / Asset", CollabSettings.AutoSoftLockOnSelect);

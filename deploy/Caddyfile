@@ -1,0 +1,12 @@
+{$VRCCOLLAB_DOMAIN:collab.example.com} {
+	encode zstd gzip
+
+	# WebSocket + Content-Addressed Blob uploads/downloads (up to 128 MiB per blob)
+	request_body {
+		max_size 150MB
+	}
+
+	reverse_proxy vrccollab-relay:8765 {
+		flush_interval -1
+	}
+}
