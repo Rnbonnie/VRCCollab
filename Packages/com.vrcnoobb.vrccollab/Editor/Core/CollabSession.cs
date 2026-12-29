@@ -50,6 +50,7 @@ namespace VRCCollab.Editor.Core
         private readonly HierarchyPresenceGui _hierarchyGui;
         private readonly VpmCompatibilityChecker _vpmChecker;
         private readonly AssetSyncHandler _assetSync;
+        private readonly LocalRelayServerManager _localRelay;
 
         private readonly Dictionary<string, PeerInfo> _peers = new Dictionary<string, PeerInfo>();
         private readonly Queue<Envelope> _pendingOpsDuringSnapshot = new Queue<Envelope>();
@@ -80,6 +81,7 @@ namespace VRCCollab.Editor.Core
         public NetIdRegistry Registry => _registry;
         public VpmCompatibilityChecker VpmChecker => _vpmChecker;
         public AssetSyncHandler AssetSync => _assetSync;
+        public LocalRelayServerManager LocalRelay => _localRelay;
 
         public event Action OnStateChanged;
 
@@ -112,6 +114,7 @@ namespace VRCCollab.Editor.Core
                         RequestSnapshotFromHost();
                 },
                 onProgressChanged: NotifyChanged);
+            _localRelay = new LocalRelayServerManager(AddLog, NotifyChanged);
 
             _ws.OnConnected += HandleWsConnected;
             _ws.OnDisconnected += HandleWsDisconnected;
@@ -140,6 +143,23 @@ namespace VRCCollab.Editor.Core
 
         // ---- Public API for UI ----
 
+        public void StartLocalServerAndHost()
+        {
+            int port = CollabSettings.LocalRelayPort;
+            bool bindAll = CollabSettings.LocalRelayBindAll;
+            _localRelay.StartServer(port, bindAll, (ok, err) =>
+            {
+                if (!ok)
+                {
+                    LastError = err;
+                    NotifyChanged();
+                    return;
+                }
+                CollabSettings.ServerUrl = $"ws://127.0.0.1:{port}/ws";
+                HostRoom();
+            });
+        }
+
         public void HostRoom()
         {
             Disconnect(sendLeave: true);
@@ -158,14 +178,19 @@ namespace VRCCollab.Editor.Core
             NotifyChanged();
         }
 
-        public void JoinRoom(string roomCode)
+        public void JoinRoom(string roomCodeOrInvite)
         {
-            string normalized = (roomCode ?? "").Trim().ToUpperInvariant();
-            if (string.IsNullOrEmpty(normalized))
+            if (!LocalRelayServerManager.TryParseInviteOrCode(roomCodeOrInvite, out string wsOverride, out string normalized))
             {
-                LastError = "Enter a Room Code first.";
+                LastError = "Enter a Room Code (VRC-XXXX-XX) or Invite URL (vrccollab://ip:port/VRC-XXXX-XX).";
                 NotifyChanged();
                 return;
+            }
+
+            if (!string.IsNullOrEmpty(wsOverride))
+            {
+                CollabSettings.ServerUrl = wsOverride;
+                AddLog($"Parsed invite -> Server: {wsOverride}, Room: {normalized}");
             }
 
             Disconnect(sendLeave: true);
@@ -325,6 +350,8 @@ namespace VRCCollab.Editor.Core
                 _registry.SaveToSessionState();
             }
             // Close socket cleanly without sending leave_room so relay triggers the 60s Domain Reload grace period!
+            // NOTE: Do NOT call _localRelay.StopServer() here — the sidecar stays alive across Domain Reloads!
+            _localRelay.Dispose();
             _assetSync.Dispose();
             _ws.Dispose();
         }
@@ -332,6 +359,9 @@ namespace VRCCollab.Editor.Core
         private void OnEditorQuitting()
         {
             Disconnect(sendLeave: true);
+            if (_localRelay.IsRunning)
+                _localRelay.StopServer();
+            _localRelay.Dispose();
             _assetSync.Dispose();
             _ws.Dispose();
         }
@@ -381,6 +411,7 @@ namespace VRCCollab.Editor.Core
         {
             _ws.PumpMainThread();
             _assetSync.PumpMainThread();
+            _localRelay.PumpMainThread();
 
             double now = EditorApplication.timeSinceStartup;
 

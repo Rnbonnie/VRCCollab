@@ -17,7 +17,9 @@ Real-time collaborative Unity Editor plugin for VRChat avatar creation (`Unity 2
   - **Smooth Transform Sync**: batched ~25 Hz broadcasting + smooth remote interpolation.
   - **Universal Inspector Property Sync**: `SerializedObject`/`SerializedProperty` diff & patch for VRChat PhysBones, Contacts, AvatarDescriptor, SkinnedMeshRenderer BlendShapes, Modular Avatar, VRCFury, etc.
   - **Dedicated Live Material Sync (lilToon & Poiyomi)**: live shader swaps (lilToon Opaque/Cutout/Transparent/Outline, Poiyomi lock/unlock), dynamic `stringTagMap` (ThryEditor `*Animated` & `OriginalShader` tags), `m_CustomRenderQueue`, keywords, floats/ints/colors/vectors/textures + tiling/offset, with debounced saving.
-  - **VPM & Shader Compatibility Check**: exchanges `Packages/vpm-manifest.json` + probed `lilToon`/`Poiyomi` shaders on join and highlights missing packages or version mismatches immediately.
+  - **Built-in Local Relay Server Launcher**: start/stop `vrccollab-relay` directly from the Unity UI (1-click **Start Local Server & Host Room**), auto-detect LAN / Tailscale / Radmin / ZeroTier IPs, survive Domain Reloads, and auto-download prebuilt binaries from GitHub Releases.
+  - **1-Click Invite Links**: copy a single `vrccollab://<ip>:<port>/<room-code>` invite link on the Host and paste it directly into the Guest's **Invite / Room Code** field to auto-fill both server address and room code.
+  - **VPM & Shader Compatibility Check**: exchanges `Packages/vpm-manifest.json` + probed `lilToon`/`Poiyomi` shaders on join, displays a collapsible scrollable mismatch list locally, and notifies the Host when a Guest is missing packages/shaders.
   - **Scoped Asset Sync (SHA-256 + exact `.meta` GUIDs)**: syncs only dependencies of the Active Scene or a selected Avatar Root (`.fbx`, `.mat`, `.png`, `.psd`, `.anim`, `.controller`, `.prefab`, `.asset`, audio, etc.) plus live file-watch for newly added/edited textures and assets. Strictly blocks `.cs`, `.dll`, `.exe`, `.asmdef`, and path traversal.
   - **Real-Time Presence**: Scene View camera frustums, floating name badges, selection wireframes, Hierarchy selection pills, and 1-click "View" camera teleport.
   - **NDMF / Play Mode safe**: automatically pauses outgoing sync during Play Mode and avatar builds.
@@ -26,18 +28,7 @@ Real-time collaborative Unity Editor plugin for VRChat avatar creation (`Unity 2
 
 ## Quick Start
 
-### 1. Run the Go Relay Server (via Nix)
-
-For local + LAN (e.g. connecting from another device on the same network):
-```bash
-git clone https://github.com/Rnbonnie/VRCCollab.git
-cd VRCCollab
-nix-shell --run "cd server && go build -o bin/vrccollab-relay ./cmd/vrccollab-relay"
-./server/bin/vrccollab-relay -addr 0.0.0.0:8765
-```
-Check health: `curl http://127.0.0.1:8765/healthz`
-
-### 2. Install the Plugin into Unity `2022.3.22f1`
+### 1. Install the Plugin into Unity `2022.3.22f1`
 
 #### Option A — Directly from Git (recommended)
 1. Open **Window → Package Manager → `+` → Add package from git URL...**
@@ -56,11 +47,25 @@ To update later: click **Update** on `VRCCollab` in Package Manager (or remove i
 1. **Window → Package Manager → `+` → Add package from disk...**
 2. Select `./Packages/com.vrcnoobb.vrccollab/package.json` inside your cloned `VRCCollab` directory.
 
-### 3. Collaborate Across Devices
+### 2. Host a Session Directly from Unity (Built-in Local Relay)
 
-1. On the host machine, run `./server/bin/vrccollab-relay -addr 0.0.0.0:8765` (make sure TCP port `8765` is open in the firewall).
-2. In Host Unity: **VRCCollab → Collab Window** → Relay URL `ws://127.0.0.1:8765/ws` → **Host New Room**.
-3. On the laptop Unity: **VRCCollab → Collab Window** → Relay URL `ws://<HOST_LAN_IP>:8765/ws` → paste Room Code → **Join Room**.
+1. Open **VRCCollab → Collab Window** on the Host Unity Editor.
+2. If you cloned the repo locally, build the relay binary once (or use **Built-in Local Relay Server → Download** once GitHub Releases are published, or click **Browse...** to select an existing binary):
+   ```bash
+   git clone https://github.com/Rnbonnie/VRCCollab.git
+   cd VRCCollab
+   nix-shell --run "cd server && go build -o bin/vrccollab-relay ./cmd/vrccollab-relay"
+   ```
+3. Click **Start Local Server & Host Room** (leave **Accept LAN / VPN connections (0.0.0.0)** checked if friends are joining over LAN, Tailscale, Radmin VPN, or ZeroTier, and allow TCP port `8765` in your firewall).
+4. Pick your LAN or VPN endpoint under **Invite Link** and click **Copy Invite** (copies `vrccollab://<ip>:8765/VRC-XXXX-XX`).
+5. On the Guest's Unity Editor: open **VRCCollab → Collab Window**, click **Paste & Join** (or paste the invite link into **Invite / Room Code** and click **Join Room**).
+
+> **Dedicated / headless server:** You can also run the Go relay standalone on any Linux/macOS/Windows machine or VPS:
+> ```bash
+> ./server/bin/vrccollab-relay -addr 0.0.0.0:8765
+> curl http://127.0.0.1:8765/healthz
+> ```
+> Then enter `ws://<server-ip>:8765/ws` (or `wss://...` behind a TLS reverse proxy) in **Relay URL**.
 
 ---
 
@@ -69,6 +74,10 @@ To update later: click **Update** on `VRCCollab` in Package Manager (or remove i
 - **Go Relay tests (`-race`)**:
   ```bash
   nix-shell --run "cd server && go test -race -v ./..."
+  ```
+- **Cross-compile relay binaries for Linux, Windows & macOS** (outputs to `server/bin/` for GitHub Releases):
+  ```bash
+  bash scripts/build-relay-binaries.sh
   ```
 - **Fast Unity C# compile verification (uses Unity 2022.3.22f1 Roslyn + Managed DLLs)**:
   ```bash

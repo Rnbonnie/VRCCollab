@@ -1,6 +1,9 @@
+using System.Collections.Generic;
+using System.IO;
 using UnityEditor;
 using UnityEngine;
 using VRCCollab.Editor.Core;
+using VRCCollab.Editor.Network;
 using VRCCollab.Editor.Sync;
 
 namespace VRCCollab.Editor.UI
@@ -9,30 +12,43 @@ namespace VRCCollab.Editor.UI
     {
         private string _joinCodeInput = "";
         private Vector2 _scrollPos;
+        private Vector2 _vpmScrollPos;
         private Vector2 _logScrollPos;
+        private Vector2 _serverLogScrollPos;
+        private bool _showLocalServer = true;
+        private bool _showServerLogs;
+        private bool _showVpmIssues = true;
         private bool _showAssetSync = true;
         private bool _showSyncOptions = true;
         private bool _showActivityLog = true;
+        private int _selectedInviteEndpointIdx;
+        private List<NetworkEndpointInfo> _cachedEndpoints;
 
         [MenuItem("VRCCollab/Collab Window", false, 10)]
         [MenuItem("Window/VRCCollab", false, 2000)]
         public static void OpenWindow()
         {
             var win = GetWindow<VRCCollabWindow>("VRCCollab");
-            win.minSize = new Vector2(360f, 520f);
+            win.minSize = new Vector2(360f, 540f);
             win.Show();
         }
 
         private void OnEnable()
         {
             if (CollabSession.Instance != null)
-                CollabSession.Instance.OnStateChanged += Repaint;
+                CollabSession.Instance.OnStateChanged += HandleSessionChanged;
         }
 
         private void OnDisable()
         {
             if (CollabSession.Instance != null)
-                CollabSession.Instance.OnStateChanged -= Repaint;
+                CollabSession.Instance.OnStateChanged -= HandleSessionChanged;
+        }
+
+        private void HandleSessionChanged()
+        {
+            _cachedEndpoints = null;
+            Repaint();
         }
 
         private void OnGUI()
@@ -52,6 +68,8 @@ namespace VRCCollab.Editor.UI
             if (session.Status == SessionStatus.Offline)
             {
                 DrawConnectionSetup(session);
+                EditorGUILayout.Space(6);
+                DrawLocalServerPanel(session);
             }
             else
             {
@@ -61,6 +79,11 @@ namespace VRCCollab.Editor.UI
                 DrawPeersPanel(session);
                 EditorGUILayout.Space(6);
                 DrawAssetSyncPanel(session);
+                if (session.LocalRelay.IsRunning)
+                {
+                    EditorGUILayout.Space(6);
+                    DrawLocalServerPanel(session);
+                }
             }
 
             if (!string.IsNullOrEmpty(session.LastError))
@@ -132,40 +155,155 @@ namespace VRCCollab.Editor.UI
         private void DrawConnectionSetup(CollabSession session)
         {
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            GUILayout.Label("Profile & Relay Server", EditorStyles.boldLabel);
+            GUILayout.Label("Connect / Join", EditorStyles.boldLabel);
 
             float prevLabelWidth = EditorGUIUtility.labelWidth;
             EditorGUIUtility.labelWidth = 96f;
-            CollabSettings.ServerUrl = EditorGUILayout.TextField("Relay URL", CollabSettings.ServerUrl);
             CollabSettings.DisplayName = EditorGUILayout.TextField("Display Name", CollabSettings.DisplayName);
             CollabSettings.PeerColor = EditorGUILayout.ColorField("User Color", CollabSettings.PeerColor);
+            CollabSettings.ServerUrl = EditorGUILayout.TextField("Relay URL", CollabSettings.ServerUrl);
             EditorGUIUtility.labelWidth = prevLabelWidth;
 
-            EditorGUILayout.Space(8);
+            EditorGUILayout.Space(6);
 
-            if (GUILayout.Button("Host New Room", GUILayout.Height(30)))
+            // Primary 1-click button: starts built-in local relay and hosts room immediately
+            using (new EditorGUI.DisabledScope(session.LocalRelay.IsStarting))
+            {
+                var prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.35f, 0.78f, 0.45f);
+                string hostLocalLabel = session.LocalRelay.IsRunning
+                    ? $"Host Room on Local Server (:{session.LocalRelay.RunningPort})"
+                    : (session.LocalRelay.IsStarting ? "Starting Local Server..." : "Start Local Server & Host Room");
+                if (GUILayout.Button(hostLocalLabel, GUILayout.Height(30)))
+                {
+                    session.StartLocalServerAndHost();
+                }
+                GUI.backgroundColor = prevBg;
+            }
+
+            EditorGUILayout.Space(4);
+            if (GUILayout.Button("Host Room on External Relay URL", GUILayout.Height(22)))
             {
                 session.HostRoom();
             }
 
-            EditorGUILayout.Space(6);
+            EditorGUILayout.Space(8);
+            GUILayout.Label("Join with Room Code or Invite Link", EditorStyles.miniBoldLabel);
             EditorGUILayout.BeginHorizontal();
-            GUILayout.Label("Room Code", GUILayout.Width(76));
             _joinCodeInput = EditorGUILayout.TextField(_joinCodeInput);
-            if (GUILayout.Button("Join Room", GUILayout.Width(92), GUILayout.Height(20)))
+            if (GUILayout.Button("Paste", GUILayout.Width(48), GUILayout.Height(20)))
+            {
+                _joinCodeInput = (EditorGUIUtility.systemCopyBuffer ?? "").Trim();
+            }
+            if (GUILayout.Button("Join", GUILayout.Width(64), GUILayout.Height(20)))
             {
                 session.JoinRoom(_joinCodeInput);
             }
             EditorGUILayout.EndHorizontal();
+            EditorGUILayout.LabelField("Accepts VRC-XXXX-XX or vrccollab://ip:port/VRC-XXXX-XX", EditorStyles.miniLabel);
 
             EditorGUILayout.EndVertical();
         }
 
-        private static void DrawActiveRoomPanel(CollabSession session)
+        private void DrawLocalServerPanel(CollabSession session)
+        {
+            var relay = session.LocalRelay;
+            string header = relay.IsRunning
+                ? $"Built-in Local Relay Server (RUNNING :{relay.RunningPort})"
+                : "Built-in Local Relay Server (Stopped)";
+
+            _showLocalServer = EditorGUILayout.Foldout(_showLocalServer, header, true, EditorStyles.foldoutHeader);
+            if (!_showLocalServer) return;
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            using (new EditorGUI.DisabledScope(relay.IsRunning || relay.IsStarting))
+            {
+                float prevLabel = EditorGUIUtility.labelWidth;
+                EditorGUIUtility.labelWidth = 96f;
+                CollabSettings.LocalRelayPort = EditorGUILayout.IntField("Listen Port", CollabSettings.LocalRelayPort);
+                EditorGUIUtility.labelWidth = prevLabel;
+                CollabSettings.LocalRelayBindAll = EditorGUILayout.ToggleLeft("Allow LAN / VPN connections (0.0.0.0)", CollabSettings.LocalRelayBindAll);
+            }
+
+            // Binary detection / browse / GitHub Releases download
+            string binPath = relay.ResolvedBinaryPath;
+            if (!string.IsNullOrEmpty(binPath))
+            {
+                EditorGUILayout.LabelField($"Binary: {Path.GetFileName(binPath)}", EditorStyles.miniLabel);
+            }
+            else
+            {
+                EditorGUILayout.HelpBox("Relay binary not found automatically. Download from GitHub Releases or select the compiled vrccollab-relay binary.", MessageType.Info);
+            }
+
+            EditorGUILayout.BeginHorizontal();
+            if (!relay.IsRunning)
+            {
+                using (new EditorGUI.DisabledScope(relay.IsStarting || string.IsNullOrEmpty(binPath)))
+                {
+                    if (GUILayout.Button(relay.IsStarting ? "Starting..." : "Start Server", GUILayout.Height(22)))
+                    {
+                        relay.StartServer(CollabSettings.LocalRelayPort, CollabSettings.LocalRelayBindAll);
+                    }
+                }
+            }
+            else
+            {
+                var prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.95f, 0.45f, 0.45f);
+                if (GUILayout.Button("Stop Server", GUILayout.Height(22)))
+                {
+                    relay.StopServer();
+                }
+                GUI.backgroundColor = prevBg;
+            }
+
+            if (GUILayout.Button("Browse...", GUILayout.Width(72), GUILayout.Height(22)))
+            {
+                string ext = Application.platform == RuntimePlatform.WindowsEditor ? "exe" : "";
+                string picked = EditorUtility.OpenFilePanel("Select vrccollab-relay binary", "", ext);
+                if (!string.IsNullOrEmpty(picked))
+                {
+                    CollabSettings.LocalRelayBinaryPath = picked;
+                    relay.RefreshBinaryPath();
+                }
+            }
+
+            using (new EditorGUI.DisabledScope(relay.IsDownloadingBinary))
+            {
+                if (GUILayout.Button(relay.IsDownloadingBinary ? "..." : "Download", GUILayout.Width(72), GUILayout.Height(22)))
+                {
+                    relay.DownloadBinaryFromGitHub();
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            if (!string.IsNullOrEmpty(relay.LastError))
+            {
+                EditorGUILayout.HelpBox(relay.LastError, MessageType.Warning);
+            }
+
+            if (relay.ServerLogs.Count > 0)
+            {
+                _showServerLogs = EditorGUILayout.Foldout(_showServerLogs, $"Server Output ({relay.ServerLogs.Count})", true);
+                if (_showServerLogs)
+                {
+                    _serverLogScrollPos = EditorGUILayout.BeginScrollView(_serverLogScrollPos, GUILayout.Height(84));
+                    for (int i = relay.ServerLogs.Count - 1; i >= 0; i--)
+                        GUILayout.Label(relay.ServerLogs[i], EditorStyles.wordWrappedMiniLabel);
+                    EditorGUILayout.EndScrollView();
+                }
+            }
+
+            EditorGUILayout.EndVertical();
+        }
+
+        private void DrawActiveRoomPanel(CollabSession session)
         {
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
-            // Row 1: Room Code + Copy + Disconnect (never clips on narrow windows)
+            // Row 1: Room Code + Copy + Leave
             EditorGUILayout.BeginHorizontal();
             GUILayout.Label("Room:", EditorStyles.boldLabel, GUILayout.Width(46));
             EditorGUILayout.SelectableLabel(session.RoomId, EditorStyles.textField, GUILayout.Height(20));
@@ -184,9 +322,16 @@ namespace VRCCollab.Editor.UI
             GUI.backgroundColor = prevBg;
             EditorGUILayout.EndHorizontal();
 
+            // Row 2 (Host only): 1-click Invite Link generator for friends (LAN / VPN / External Relay)
+            if (session.IsHost)
+            {
+                EditorGUILayout.Space(4);
+                DrawHostInviteRow(session);
+            }
+
             EditorGUILayout.Space(4);
 
-            // Row 2: Quick Sync Actions
+            // Row 3: Quick Sync Actions
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("Sync Selected Material", GUILayout.Height(22)))
             {
@@ -212,12 +357,54 @@ namespace VRCCollab.Editor.UI
             EditorGUILayout.EndVertical();
         }
 
-        private static void DrawVpmCompatibilityPanel(CollabSession session)
+        private void DrawHostInviteRow(CollabSession session)
+        {
+            string inviteUrl;
+            if (session.LocalRelay.IsRunning)
+            {
+                if (_cachedEndpoints == null)
+                    _cachedEndpoints = session.LocalRelay.GetShareableEndpoints();
+
+                if (_cachedEndpoints.Count > 0)
+                {
+                    _selectedInviteEndpointIdx = Mathf.Clamp(_selectedInviteEndpointIdx, 0, _cachedEndpoints.Count - 1);
+                    string[] labels = new string[_cachedEndpoints.Count];
+                    for (int i = 0; i < _cachedEndpoints.Count; i++)
+                        labels[i] = $"{_cachedEndpoints[i].Label} ({_cachedEndpoints[i].IpAddress})";
+
+                    EditorGUILayout.BeginHorizontal();
+                    GUILayout.Label("Invite:", EditorStyles.miniBoldLabel, GUILayout.Width(46));
+                    _selectedInviteEndpointIdx = EditorGUILayout.Popup(_selectedInviteEndpointIdx, labels);
+                    inviteUrl = LocalRelayServerManager.BuildInviteString(_cachedEndpoints[_selectedInviteEndpointIdx].WsUrl, session.RoomId);
+                    if (GUILayout.Button("Copy Invite", GUILayout.Width(84), GUILayout.Height(19)))
+                    {
+                        EditorGUIUtility.systemCopyBuffer = inviteUrl;
+                    }
+                    EditorGUILayout.EndHorizontal();
+                    return;
+                }
+            }
+
+            inviteUrl = LocalRelayServerManager.BuildInviteString(CollabSettings.ServerUrl, session.RoomId);
+            EditorGUILayout.BeginHorizontal();
+            GUILayout.Label("Invite:", EditorStyles.miniBoldLabel, GUILayout.Width(46));
+            EditorGUILayout.SelectableLabel(inviteUrl, EditorStyles.textField, GUILayout.Height(19));
+            if (GUILayout.Button("Copy Invite", GUILayout.Width(84), GUILayout.Height(19)))
+            {
+                EditorGUIUtility.systemCopyBuffer = inviteUrl;
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawVpmCompatibilityPanel(CollabSession session)
         {
             var checker = session.VpmChecker;
             if (checker == null || !checker.HasCheckedRemote) return;
 
-            if (checker.Issues.Count == 0)
+            bool hasLocalIssues = checker.Issues.Count > 0;
+            bool hasPeerMissing = checker.PeerMissingSummaries.Count > 0;
+
+            if (!hasLocalIssues && !hasPeerMissing)
             {
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                 var prev = GUI.contentColor;
@@ -230,17 +417,43 @@ namespace VRCCollab.Editor.UI
             }
 
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            GUILayout.Label($"VPM & Shader Compatibility ({checker.Issues.Count})", EditorStyles.boldLabel);
-            for (int i = 0; i < checker.Issues.Count && i < 8; i++)
+
+            // Compact peer-missing summaries (so Host immediately knows why a Guest sees pink shaders!)
+            if (hasPeerMissing)
             {
-                var issue = checker.Issues[i];
-                var msgType = issue.Severity == VpmIssueSeverity.Error ? MessageType.Error : MessageType.Warning;
-                EditorGUILayout.HelpBox($"{issue.Title}\n{issue.Detail}", msgType);
+                for (int i = 0; i < checker.PeerMissingSummaries.Count; i++)
+                {
+                    var s = checker.PeerMissingSummaries[i];
+                    string preview = string.IsNullOrEmpty(s.PreviewNames) ? "" : $"\nMissing: {s.PreviewNames}...";
+                    EditorGUILayout.HelpBox(
+                        $"{s.PeerLabel} is missing {s.MissingPackageCount} VPM package(s) / {s.MissingShaderCount} shader(s).{preview}",
+                        MessageType.Warning);
+                }
             }
-            if (checker.Issues.Count > 8)
+
+            // Collapsible & scrollable local issues list so it never pushes Collaborators/Asset Sync off-screen
+            if (hasLocalIssues)
             {
-                EditorGUILayout.LabelField($"... and {checker.Issues.Count - 8} more issue(s).", EditorStyles.miniLabel);
+                _showVpmIssues = EditorGUILayout.Foldout(
+                    _showVpmIssues,
+                    $"Missing in YOUR project ({checker.Issues.Count} package/shader notice(s))",
+                    true,
+                    EditorStyles.foldoutHeader);
+
+                if (_showVpmIssues)
+                {
+                    float scrollH = Mathf.Min(150f, checker.Issues.Count * 42f + 8f);
+                    _vpmScrollPos = EditorGUILayout.BeginScrollView(_vpmScrollPos, GUILayout.Height(scrollH));
+                    for (int i = 0; i < checker.Issues.Count; i++)
+                    {
+                        var issue = checker.Issues[i];
+                        var msgType = issue.Severity == VpmIssueSeverity.Error ? MessageType.Error : MessageType.Warning;
+                        EditorGUILayout.HelpBox($"{issue.Title}\n{issue.Detail}", msgType);
+                    }
+                    EditorGUILayout.EndScrollView();
+                }
             }
+
             EditorGUILayout.EndVertical();
             EditorGUILayout.Space(6);
         }
@@ -335,7 +548,6 @@ namespace VRCCollab.Editor.UI
 
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
-            // ToggleLeft prevents any label truncation regardless of window width!
             CollabSettings.SyncHierarchy = EditorGUILayout.ToggleLeft("Sync Hierarchy & Components", CollabSettings.SyncHierarchy);
             CollabSettings.SyncTransforms = EditorGUILayout.ToggleLeft("Sync Transforms (Smooth)", CollabSettings.SyncTransforms);
             CollabSettings.SyncProperties = EditorGUILayout.ToggleLeft("Sync Inspector Properties (PhysBones / BlendShapes / MA)", CollabSettings.SyncProperties);

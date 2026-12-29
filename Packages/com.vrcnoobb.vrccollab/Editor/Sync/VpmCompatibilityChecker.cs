@@ -20,6 +20,14 @@ namespace VRCCollab.Editor.Sync
         public string Detail;
     }
 
+    public sealed class PeerMissingSummary
+    {
+        public string PeerLabel;
+        public int MissingPackageCount;
+        public int MissingShaderCount;
+        public string PreviewNames;
+    }
+
     /// <summary>
     /// Reads local VPM (Packages/vpm-manifest.json) + detected VRChat shaders (lilToon, Poiyomi)
     /// and compares against remote collaborators' manifests to surface missing SDKs/shaders immediately.
@@ -40,26 +48,28 @@ namespace VRCCollab.Editor.Sync
             "\"([a-zA-Z0-9_.\\-]+)\"\\s*:\\s*\\{\\s*\"version\"\\s*:\\s*\"([^\"]+)\"",
             RegexOptions.Compiled | RegexOptions.Singleline);
 
-        private static readonly Regex UpmEntryRegex = new Regex(
-            "\"([a-zA-Z0-9_.\\-]+)\"\\s*:\\s*\"([^\"]+)\"",
-            RegexOptions.Compiled);
-
         private readonly Dictionary<string, VpmManifestPayload> _remoteManifests = new Dictionary<string, VpmManifestPayload>();
+        private readonly Dictionary<string, string> _peerLabels = new Dictionary<string, string>();
         private readonly List<VpmCompatibilityIssue> _issues = new List<VpmCompatibilityIssue>();
+        private readonly List<PeerMissingSummary> _peerMissingSummaries = new List<PeerMissingSummary>();
 
         public VpmManifestPayload LocalManifest { get; private set; }
         public IReadOnlyList<VpmCompatibilityIssue> Issues => _issues;
+        public IReadOnlyList<PeerMissingSummary> PeerMissingSummaries => _peerMissingSummaries;
         public bool HasCheckedRemote => _remoteManifests.Count > 0;
 
         public void Clear()
         {
             _remoteManifests.Clear();
+            _peerLabels.Clear();
             _issues.Clear();
+            _peerMissingSummaries.Clear();
         }
 
         public void RemovePeer(string peerId)
         {
             if (string.IsNullOrEmpty(peerId)) return;
+            _peerLabels.Remove(peerId);
             if (_remoteManifests.Remove(peerId))
             {
                 RecomputeIssues();
@@ -142,12 +152,14 @@ namespace VRCCollab.Editor.Sync
 
             remote.peerId = pid;
             _remoteManifests[pid] = remote;
-            RecomputeIssues(isRemoteHost ? pid : null, peerName);
+            _peerLabels[pid] = string.IsNullOrEmpty(peerName) ? pid : peerName;
+            RecomputeIssues();
         }
 
-        private void RecomputeIssues(string preferredHostPeerId = null, string peerLabel = null)
+        private void RecomputeIssues()
         {
             _issues.Clear();
+            _peerMissingSummaries.Clear();
             if (LocalManifest == null || _remoteManifests.Count == 0) return;
 
             var localPkgs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -161,7 +173,15 @@ namespace VRCCollab.Editor.Sync
             foreach (var kv in _remoteManifests)
             {
                 var remote = kv.Value;
-                string who = !string.IsNullOrEmpty(peerLabel) && kv.Key == preferredHostPeerId ? peerLabel : kv.Key;
+                string who = _peerLabels.TryGetValue(kv.Key, out var lbl) ? lbl : kv.Key;
+
+                var remotePkgs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (remote.packages != null)
+                {
+                    foreach (var rp in remote.packages)
+                        remotePkgs[rp.name] = rp.version ?? "";
+                }
+                var remoteShaders = new HashSet<string>(remote.detectedShaders ?? new List<string>(), StringComparer.Ordinal);
 
                 if (!string.IsNullOrEmpty(remote.unityVersion) && remote.unityVersion != LocalManifest.unityVersion)
                 {
@@ -173,55 +193,87 @@ namespace VRCCollab.Editor.Sync
                     });
                 }
 
-                // Check packages remote has that local is missing or has different major/minor
-                if (remote.packages != null)
+                // 1. Check packages remote has that local is missing
+                foreach (var rp in remotePkgs)
                 {
-                    foreach (var rp in remote.packages)
-                    {
-                        if (string.Equals(rp.name, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase))
-                            continue;
+                    if (string.Equals(rp.Key, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                        if (!localPkgs.TryGetValue(rp.name, out string localVer))
+                    if (!localPkgs.TryGetValue(rp.Key, out string localVer))
+                    {
+                        bool critical = IsCriticalVrcPackage(rp.Key);
+                        _issues.Add(new VpmCompatibilityIssue
                         {
-                            bool critical = IsCriticalVrcPackage(rp.name);
+                            Severity = critical ? VpmIssueSeverity.Error : VpmIssueSeverity.Warning,
+                            Title = $"Missing VPM package: {rp.Key}",
+                            Detail = $"{who} has v{rp.Value}. Install via VCC/ALCOM to avoid missing scripts or pink materials."
+                        });
+                    }
+                    else if (!string.IsNullOrEmpty(rp.Value) && !string.IsNullOrEmpty(localVer) && localVer != rp.Value)
+                    {
+                        if (IsCriticalVrcPackage(rp.Key))
+                        {
                             _issues.Add(new VpmCompatibilityIssue
                             {
-                                Severity = critical ? VpmIssueSeverity.Error : VpmIssueSeverity.Warning,
-                                Title = $"Missing VPM package: {rp.name}",
-                                Detail = $"Remote has v{rp.version}. Install via VCC/ALCOM to avoid missing scripts or pink materials."
+                                Severity = VpmIssueSeverity.Warning,
+                                Title = $"Version diff: {rp.Key}",
+                                Detail = $"Local: v{localVer} vs {who}: v{rp.Value}"
                             });
-                        }
-                        else if (!string.IsNullOrEmpty(rp.version) && !string.IsNullOrEmpty(localVer) && localVer != rp.version)
-                        {
-                            if (IsCriticalVrcPackage(rp.name))
-                            {
-                                _issues.Add(new VpmCompatibilityIssue
-                                {
-                                    Severity = VpmIssueSeverity.Warning,
-                                    Title = $"Version diff: {rp.name}",
-                                    Detail = $"Local: v{localVer} vs Remote: v{rp.version}"
-                                });
-                            }
                         }
                     }
                 }
 
-                // Check critical shaders (lilToon / Poiyomi)
-                if (remote.detectedShaders != null)
+                // 2. Check critical shaders remote has that local is missing
+                foreach (var s in remoteShaders)
                 {
-                    foreach (var s in remote.detectedShaders)
+                    if (s == "Standard") continue;
+                    if (!localShaders.Contains(s))
                     {
-                        if (s == "Standard") continue;
-                        if (!localShaders.Contains(s))
+                        _issues.Add(new VpmCompatibilityIssue
                         {
-                            _issues.Add(new VpmCompatibilityIssue
-                            {
-                                Severity = VpmIssueSeverity.Error,
-                                Title = $"Missing shader: {s}",
-                                Detail = "Materials using this shader will appear pink until installed."
-                            });
-                        }
+                            Severity = VpmIssueSeverity.Error,
+                            Title = $"Missing shader: {s}",
+                            Detail = "Materials using this shader will appear pink until installed."
+                        });
                     }
+                }
+
+                // 3. Reverse check: inform Host/peers if THIS remote peer is missing our critical packages/shaders
+                int peerMissingPkgs = 0;
+                int peerMissingShaders = 0;
+                var preview = new List<string>(4);
+
+                foreach (var lp in localPkgs)
+                {
+                    if (string.Equals(lp.Key, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!remotePkgs.ContainsKey(lp.Key))
+                    {
+                        peerMissingPkgs++;
+                        if (preview.Count < 4 && IsCriticalVrcPackage(lp.Key))
+                            preview.Add(lp.Key);
+                    }
+                }
+                foreach (var ls in localShaders)
+                {
+                    if (ls == "Standard") continue;
+                    if (!remoteShaders.Contains(ls))
+                    {
+                        peerMissingShaders++;
+                        if (preview.Count < 4)
+                            preview.Add(ls);
+                    }
+                }
+
+                if (peerMissingPkgs > 0 || peerMissingShaders > 0)
+                {
+                    _peerMissingSummaries.Add(new PeerMissingSummary
+                    {
+                        PeerLabel = who,
+                        MissingPackageCount = peerMissingPkgs,
+                        MissingShaderCount = peerMissingShaders,
+                        PreviewNames = string.Join(", ", preview)
+                    });
                 }
             }
         }

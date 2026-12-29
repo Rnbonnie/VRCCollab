@@ -123,6 +123,44 @@ namespace VRCCollab.Editor.Core
             set => EditorPrefs.SetFloat(PrefPrefix + "MaterialPollRateHz", Mathf.Clamp(value, 2f, 30f));
         }
 
+        // ---- Built-in Local Relay Server Prefs ----
+
+        public static int LocalRelayPort
+        {
+            get => EditorPrefs.GetInt(PrefPrefix + "LocalRelayPort", 8765);
+            set => EditorPrefs.SetInt(PrefPrefix + "LocalRelayPort", Mathf.Clamp(value, 1024, 65535));
+        }
+
+        public static bool LocalRelayBindAll
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "LocalRelayBindAll", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "LocalRelayBindAll", value);
+        }
+
+        public static string LocalRelayBinaryPath
+        {
+            get => EditorPrefs.GetString(PrefPrefix + "LocalRelayBinaryPath", "");
+            set => EditorPrefs.SetString(PrefPrefix + "LocalRelayBinaryPath", value ?? "");
+        }
+
+        public static int LocalRelayPid
+        {
+            get => SessionState.GetInt(SessionPrefix + "LocalRelayPid", -1);
+            set => SessionState.SetInt(SessionPrefix + "LocalRelayPid", value);
+        }
+
+        public static int LocalRelayRunningPort
+        {
+            get => SessionState.GetInt(SessionPrefix + "LocalRelayRunningPort", 0);
+            set => SessionState.SetInt(SessionPrefix + "LocalRelayRunningPort", value);
+        }
+
+        public static bool LocalRelayRunningBindAll
+        {
+            get => SessionState.GetBool(SessionPrefix + "LocalRelayRunningBindAll", true);
+            set => SessionState.SetBool(SessionPrefix + "LocalRelayRunningBindAll", value);
+        }
+
         // ---- Domain-Reload Surviving SessionState ----
 
         public static bool SessionActive
