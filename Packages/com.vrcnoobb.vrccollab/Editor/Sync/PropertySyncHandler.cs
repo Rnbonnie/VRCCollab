@@ -325,6 +325,9 @@ namespace VRCCollab.Editor.Sync
                 case SerializedPropertyType.Integer:
                     dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Int", intVal = sp.intValue };
                     return true;
+                case SerializedPropertyType.LayerMask:
+                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "LayerMask", intVal = sp.intValue };
+                    return true;
                 case SerializedPropertyType.Boolean:
                     dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Bool", boolVal = sp.boolValue };
                     return true;
@@ -389,6 +392,13 @@ namespace VRCCollab.Editor.Sync
                     return true;
                 case "Int":
                     if (sp.propertyType != SerializedPropertyType.Integer) return false;
+                    if (sp.numericType == SerializedPropertyNumericType.UInt32)
+                        sp.uintValue = unchecked((uint)dto.intVal);
+                    else
+                        sp.intValue = dto.intVal;
+                    return true;
+                case "LayerMask":
+                    if (sp.propertyType != SerializedPropertyType.LayerMask) return false;
                     sp.intValue = dto.intVal;
                     return true;
                 case "Bool":

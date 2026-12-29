@@ -13,15 +13,17 @@ namespace VRCCollab.Editor.Sync
     {
         private static readonly HashSet<string> AllowedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            // Materials & Shaders (data-only graphs; raw .shader/.cginc excluded by default for safety)
+            // Materials & GPU Shaders (safe non-C# shader/graph assets; .cs/.dll/.exe remain strictly blocked)
             ".mat", ".physicmaterial", ".physicsmaterial2d", ".guiskin", ".flare",
+            ".shader", ".cginc", ".hlsl", ".glslinc", ".shadergraph", ".shadersubgraph", ".compute", ".raytrace",
             // Textures & Images
             ".png", ".jpg", ".jpeg", ".tga", ".psd", ".psb", ".tif", ".tiff", ".exr", ".hdr", ".bmp", ".gif", ".webp",
-            ".cubemap", ".rendertexture", ".ies",
-            // 3D Models & Meshes
-            ".fbx", ".obj", ".dae", ".mesh", ".prefab",
-            // Animations & Controllers & VRChat ScriptableObject Assets (VRCExpressionsMenu, VRCExpressionParameters, etc.)
+            ".cubemap", ".rendertexture", ".ies", ".dds", ".ktx", ".ktx2",
+            // 3D Models & Meshes (including VRCQuestTools .vqtmesh)
+            ".fbx", ".obj", ".dae", ".mesh", ".vqtmesh", ".prefab", ".glb", ".gltf", ".blend", ".3ds", ".dxf", ".vrm",
+            // Animations, Controllers, VRChat ScriptableObject & Data Assets
             ".anim", ".controller", ".overridecontroller", ".mask", ".asset", ".playable", ".signal", ".lighting",
+            ".json", ".txt", ".bytes", ".yaml", ".yml", ".xml", ".csv",
             // Audio
             ".wav", ".ogg", ".mp3", ".aif", ".aiff", ".flac",
             // Fonts
