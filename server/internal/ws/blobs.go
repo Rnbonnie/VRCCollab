@@ -13,7 +13,7 @@ import (
 )
 
 func (h *Handler) serveBlob(w http.ResponseWriter, req *http.Request) {
-	files, exists, ok := h.rooms.PeerBlobs(req.PathValue("roomId"),
+	files, canEdit, exists, ok := h.rooms.PeerBlobs(req.PathValue("roomId"),
 		req.Header.Get("X-Peer-Id"), req.Header.Get("X-Resume-Token"))
 	if !exists {
 		http.NotFound(w, req)
@@ -25,6 +25,10 @@ func (h *Handler) serveBlob(w http.ResponseWriter, req *http.Request) {
 	}
 	hash := req.PathValue("sha256")
 	if req.Method == http.MethodPut {
+		if !canEdit {
+			http.Error(w, "read-only viewer cannot upload blobs", http.StatusForbidden)
+			return
+		}
 		size, err := files.Put(hash, req.Body)
 		if err != nil {
 			blobError(w, err)

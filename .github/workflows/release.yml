@@ -1,0 +1,53 @@
+name: Release Relay Binaries & VPM Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Verify Go relay server
+        working-directory: server
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Build cross-platform Go relay binaries
+        run: |
+          bash scripts/build-relay-binaries.sh dist/bin
+
+      - name: Build VPM package zip and index.json
+        env:
+          VPM_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          bash scripts/build-vpm-repo.sh dist/vpm
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/bin/vrccollab-relay-linux-amd64
+            dist/bin/vrccollab-relay-linux-arm64
+            dist/bin/vrccollab-relay-windows-amd64.exe
+            dist/bin/vrccollab-relay-darwin-amd64
+            dist/bin/vrccollab-relay-darwin-arm64
+            dist/vpm/com.vrcnoobb.vrccollab-*.zip
+            dist/vpm/index.json

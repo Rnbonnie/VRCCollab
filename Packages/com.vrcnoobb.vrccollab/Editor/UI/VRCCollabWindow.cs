@@ -4,6 +4,7 @@ using UnityEditor;
 using UnityEngine;
 using VRCCollab.Editor.Core;
 using VRCCollab.Editor.Network;
+using VRCCollab.Editor.Protocol;
 using VRCCollab.Editor.Sync;
 
 namespace VRCCollab.Editor.UI
@@ -18,6 +19,7 @@ namespace VRCCollab.Editor.UI
         private bool _showLocalServer = true;
         private bool _showServerLogs;
         private bool _showVpmIssues = true;
+        private bool _showSoftLocks = true;
         private bool _showAssetSync = true;
         private bool _showSyncOptions = true;
         private bool _showActivityLog = true;
@@ -71,12 +73,23 @@ namespace VRCCollab.Editor.UI
                 EditorGUILayout.Space(6);
                 DrawLocalServerPanel(session);
             }
+            else if (session.Status == SessionStatus.WaitingApproval)
+            {
+                DrawWaitingApprovalPanel(session);
+            }
             else
             {
                 DrawActiveRoomPanel(session);
+                if (session.IsHost && session.PendingJoinRequests.Count > 0)
+                {
+                    EditorGUILayout.Space(6);
+                    DrawPendingJoinRequestsPanel(session);
+                }
                 EditorGUILayout.Space(6);
                 DrawVpmCompatibilityPanel(session);
                 DrawPeersPanel(session);
+                EditorGUILayout.Space(6);
+                DrawSoftLocksPanel(session);
                 EditorGUILayout.Space(6);
                 DrawAssetSyncPanel(session);
                 if (session.LocalRelay.IsRunning)
@@ -111,10 +124,21 @@ namespace VRCCollab.Editor.UI
             switch (session.Status)
             {
                 case SessionStatus.Connected:
-                    badgeColor = session.IsPausedForPlayOrBuild ? new Color(1f, 0.78f, 0.2f) : new Color(0.32f, 0.81f, 0.4f);
+                {
+                    string roleLabel = session.IsHost
+                        ? "HOST"
+                        : (session.CanEdit ? "EDITOR" : "VIEWER (READ-ONLY)");
+                    badgeColor = session.IsPausedForPlayOrBuild
+                        ? new Color(1f, 0.78f, 0.2f)
+                        : (session.CanEdit ? new Color(0.32f, 0.81f, 0.4f) : new Color(0.35f, 0.72f, 1f));
                     statusText = session.IsPausedForPlayOrBuild
-                        ? $"PAUSED (Play/Build) · {session.Role.ToUpperInvariant()}"
-                        : $"CONNECTED · {session.Role.ToUpperInvariant()}";
+                        ? $"PAUSED (Play/Build) · {roleLabel}"
+                        : $"CONNECTED · {roleLabel}";
+                    break;
+                }
+                case SessionStatus.WaitingApproval:
+                    badgeColor = new Color(1f, 0.78f, 0.2f);
+                    statusText = "WAITING FOR HOST APPROVAL...";
                     break;
                 case SessionStatus.Connecting:
                 case SessionStatus.Joining:
@@ -144,11 +168,27 @@ namespace VRCCollab.Editor.UI
             }
             EditorGUILayout.EndHorizontal();
 
+            if (session.IsConnected && !session.CanEdit)
+            {
+                EditorGUILayout.HelpBox("Read-only Viewer mode: you receive all live edits and assets, but your local changes are not sent to peers.", MessageType.Info);
+            }
+
             if (session.IsConnected && !session.HostOnline)
             {
                 EditorGUILayout.HelpBox("Host is temporarily offline (likely Domain Reload / Play Mode). Waiting for Host to resume...", MessageType.Warning);
             }
 
+            EditorGUILayout.EndVertical();
+        }
+
+        private static void DrawWaitingApprovalPanel(CollabSession session)
+        {
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            EditorGUILayout.HelpBox($"Waiting for Host of room {session.RoomId} to approve your join request...", MessageType.Info);
+            if (GUILayout.Button("Cancel Join Request", GUILayout.Height(24)))
+            {
+                session.Disconnect(sendLeave: false);
+            }
             EditorGUILayout.EndVertical();
         }
 
@@ -163,6 +203,10 @@ namespace VRCCollab.Editor.UI
             CollabSettings.PeerColor = EditorGUILayout.ColorField("User Color", CollabSettings.PeerColor);
             CollabSettings.ServerUrl = EditorGUILayout.TextField("Relay URL", CollabSettings.ServerUrl);
             EditorGUIUtility.labelWidth = prevLabelWidth;
+
+            EditorGUILayout.Space(4);
+            CollabSettings.HostRequireApproval = EditorGUILayout.ToggleLeft("Require Host approval for joining guests", CollabSettings.HostRequireApproval);
+            CollabSettings.HostDefaultReadOnly = EditorGUILayout.ToggleLeft("Guests join as Read-Only Viewer by default", CollabSettings.HostDefaultReadOnly);
 
             EditorGUILayout.Space(6);
 
@@ -191,11 +235,13 @@ namespace VRCCollab.Editor.UI
             GUILayout.Label("Join with Room Code or Invite Link", EditorStyles.miniBoldLabel);
             EditorGUILayout.BeginHorizontal();
             _joinCodeInput = EditorGUILayout.TextField(_joinCodeInput);
-            if (GUILayout.Button("Paste", GUILayout.Width(48), GUILayout.Height(20)))
+            if (GUILayout.Button("Paste & Join", GUILayout.Width(84), GUILayout.Height(20)))
             {
                 _joinCodeInput = (EditorGUIUtility.systemCopyBuffer ?? "").Trim();
+                if (!string.IsNullOrEmpty(_joinCodeInput))
+                    session.JoinRoom(_joinCodeInput);
             }
-            if (GUILayout.Button("Join", GUILayout.Width(64), GUILayout.Height(20)))
+            if (GUILayout.Button("Join", GUILayout.Width(52), GUILayout.Height(20)))
             {
                 session.JoinRoom(_joinCodeInput);
             }
@@ -322,20 +368,36 @@ namespace VRCCollab.Editor.UI
             GUI.backgroundColor = prevBg;
             EditorGUILayout.EndHorizontal();
 
-            // Row 2 (Host only): 1-click Invite Link generator for friends (LAN / VPN / External Relay)
+            // Row 2 (Host only): 1-click Invite Link generator + live Room Access toggles
             if (session.IsHost)
             {
                 EditorGUILayout.Space(4);
                 DrawHostInviteRow(session);
+
+                EditorGUILayout.Space(4);
+                EditorGUILayout.BeginHorizontal();
+                bool nextApproval = EditorGUILayout.ToggleLeft("Require Approval", session.RoomRequireApproval, GUILayout.Width(128));
+                bool isDefaultViewer = session.RoomDefaultPermission == PeerPermissions.Viewer;
+                bool nextDefaultViewer = EditorGUILayout.ToggleLeft("Default Read-Only", isDefaultViewer);
+                if (nextApproval != session.RoomRequireApproval || nextDefaultViewer != isDefaultViewer)
+                {
+                    CollabSettings.HostRequireApproval = nextApproval;
+                    CollabSettings.HostDefaultReadOnly = nextDefaultViewer;
+                    session.UpdateRoomSettings(nextApproval, nextDefaultViewer ? PeerPermissions.Viewer : PeerPermissions.Editor);
+                }
+                EditorGUILayout.EndHorizontal();
             }
 
             EditorGUILayout.Space(4);
 
             // Row 3: Quick Sync Actions
             EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("Sync Selected Material", GUILayout.Height(22)))
+            using (new EditorGUI.DisabledScope(!session.CanEdit))
             {
-                session.ForceSyncSelectedMaterials();
+                if (GUILayout.Button("Sync Selected Material", GUILayout.Height(22)))
+                {
+                    session.ForceSyncSelectedMaterials();
+                }
             }
 
             if (session.IsHost)
@@ -353,6 +415,61 @@ namespace VRCCollab.Editor.UI
                 }
             }
             EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.EndVertical();
+        }
+
+        private static void DrawPendingJoinRequestsPanel(CollabSession session)
+        {
+            var prevBg = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(1f, 0.88f, 0.45f, 0.45f);
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            GUI.backgroundColor = prevBg;
+
+            GUILayout.Label($"Pending Join Requests ({session.PendingJoinRequests.Count})", EditorStyles.boldLabel);
+
+            for (int i = 0; i < session.PendingJoinRequests.Count; i++)
+            {
+                var req = session.PendingJoinRequests[i];
+                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                GUILayout.Label($"{req.displayName}  (Unity {req.unityVersion})", EditorStyles.miniBoldLabel);
+                EditorGUILayout.BeginHorizontal();
+
+                var bg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.4f, 0.85f, 0.45f);
+                if (GUILayout.Button("Allow Editor", EditorStyles.miniButton, GUILayout.Height(20)))
+                {
+                    session.ApproveJoinRequest(req.requestId, PeerPermissions.Editor);
+                    GUI.backgroundColor = bg;
+                    EditorGUILayout.EndHorizontal();
+                    EditorGUILayout.EndVertical();
+                    break;
+                }
+
+                GUI.backgroundColor = new Color(0.45f, 0.78f, 1f);
+                if (GUILayout.Button("Allow Viewer", EditorStyles.miniButton, GUILayout.Height(20)))
+                {
+                    session.ApproveJoinRequest(req.requestId, PeerPermissions.Viewer);
+                    GUI.backgroundColor = bg;
+                    EditorGUILayout.EndHorizontal();
+                    EditorGUILayout.EndVertical();
+                    break;
+                }
+
+                GUI.backgroundColor = new Color(0.95f, 0.45f, 0.45f);
+                if (GUILayout.Button("Deny", EditorStyles.miniButton, GUILayout.Width(52), GUILayout.Height(20)))
+                {
+                    session.DenyJoinRequest(req.requestId);
+                    GUI.backgroundColor = bg;
+                    EditorGUILayout.EndHorizontal();
+                    EditorGUILayout.EndVertical();
+                    break;
+                }
+                GUI.backgroundColor = bg;
+
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.EndVertical();
+            }
 
             EditorGUILayout.EndVertical();
         }
@@ -463,6 +580,7 @@ namespace VRCCollab.Editor.UI
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             GUILayout.Label($"Collaborators ({session.Peers.Count})", EditorStyles.boldLabel);
 
+            string kickTargetId = null;
             foreach (var peer in session.Peers.Values)
             {
                 EditorGUILayout.BeginHorizontal();
@@ -474,21 +592,122 @@ namespace VRCCollab.Editor.UI
                 GUI.contentColor = prev;
 
                 string selfTag = peer.peerId == session.PeerId ? " (You)" : "";
-                string roleTag = peer.role == "host" ? " [Host]" : "";
+                string permLabel = peer.role == "host"
+                    ? " [Host]"
+                    : (peer.permission == PeerPermissions.Viewer ? " [Viewer]" : " [Editor]");
                 string offlineTag = peer.online ? "" : " (Reconnecting)";
-                GUILayout.Label($"{peer.displayName}{selfTag}{roleTag}{offlineTag}", GUILayout.ExpandWidth(true));
+                GUILayout.Label($"{peer.displayName}{selfTag}{permLabel}{offlineTag}", GUILayout.ExpandWidth(true));
 
                 if (peer.peerId != session.PeerId &&
                     session.Presence.RemotePeers.TryGetValue(peer.peerId, out var pres) &&
                     pres.HasCamera)
                 {
-                    if (GUILayout.Button("View", EditorStyles.miniButton, GUILayout.Width(46)))
+                    if (GUILayout.Button("View", EditorStyles.miniButton, GUILayout.Width(42)))
                     {
                         session.FocusOnPeerCamera(peer.peerId);
                     }
                 }
 
+                // Host moderation controls (toggle Editor <-> Viewer, or Kick)
+                if (session.IsHost && peer.peerId != session.PeerId && peer.role != "host")
+                {
+                    bool isViewer = peer.permission == PeerPermissions.Viewer;
+                    string permBtn = isViewer ? "Make Editor" : "Read-Only";
+                    if (GUILayout.Button(permBtn, EditorStyles.miniButton, GUILayout.Width(76)))
+                    {
+                        session.SetPeerPermission(peer.peerId, isViewer ? PeerPermissions.Editor : PeerPermissions.Viewer);
+                    }
+
+                    var bg = GUI.backgroundColor;
+                    GUI.backgroundColor = new Color(0.95f, 0.45f, 0.45f);
+                    if (GUILayout.Button("Kick", EditorStyles.miniButton, GUILayout.Width(40)))
+                    {
+                        kickTargetId = peer.peerId;
+                    }
+                    GUI.backgroundColor = bg;
+                }
+
                 EditorGUILayout.EndHorizontal();
+            }
+
+            if (!string.IsNullOrEmpty(kickTargetId))
+            {
+                session.KickPeer(kickTargetId);
+            }
+
+            EditorGUILayout.EndVertical();
+        }
+
+        private void DrawSoftLocksPanel(CollabSession session)
+        {
+            var locks = session.SoftLocks;
+            int totalLocks = locks.LocalManualLocks.Count + locks.RemoteLocks.Count;
+            _showSoftLocks = EditorGUILayout.Foldout(
+                _showSoftLocks,
+                totalLocks > 0 ? $"Soft Locks ({totalLocks} active)" : "Soft Locks (Objects / Materials / Animators)",
+                true,
+                EditorStyles.foldoutHeader);
+            if (!_showSoftLocks) return;
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            using (new EditorGUI.DisabledScope(!session.CanEdit || Selection.activeObject == null))
+            {
+                bool isSelLocked = Selection.activeObject != null && locks.IsLocallyLocked(Selection.activeObject);
+                string selName = Selection.activeObject != null ? Selection.activeObject.name : "Nothing selected";
+                string btnLabel = isSelLocked ? $"Unlock Selected ({selName})" : $"Lock Selected ({selName})";
+                if (GUILayout.Button(btnLabel, GUILayout.Height(22)))
+                {
+                    session.ToggleManualLockOnSelection();
+                }
+            }
+
+            if (locks.LocalManualLocks.Count > 0)
+            {
+                EditorGUILayout.Space(2);
+                string unlockKey = null;
+                foreach (var entry in locks.LocalManualLocks.Values)
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    GUILayout.Label($"[YOUR LOCK] {entry.TargetLabel}", EditorStyles.miniBoldLabel, GUILayout.ExpandWidth(true));
+                    if (GUILayout.Button("Ping", EditorStyles.miniButton, GUILayout.Width(42)))
+                    {
+                        var targetObj = locks.ResolveObjectFromKey(entry.TargetKey);
+                        if (targetObj != null) EditorGUIUtility.PingObject(targetObj);
+                    }
+                    if (GUILayout.Button("Unlock", EditorStyles.miniButton, GUILayout.Width(52)))
+                    {
+                        unlockKey = entry.TargetKey;
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+                if (!string.IsNullOrEmpty(unlockKey))
+                    session.ReleaseManualLock(unlockKey);
+            }
+
+            if (locks.RemoteLocks.Count > 0)
+            {
+                EditorGUILayout.Space(2);
+                foreach (var entry in locks.RemoteLocks.Values)
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    var prev = GUI.contentColor;
+                    GUI.contentColor = Color.Lerp(entry.Color, Color.white, 0.45f);
+                    string kind = entry.ExplicitLock ? "LOCK" : "Editing";
+                    GUILayout.Label($"[{kind}] {entry.TargetLabel} — {entry.DisplayName}", EditorStyles.miniLabel, GUILayout.ExpandWidth(true));
+                    GUI.contentColor = prev;
+
+                    if (GUILayout.Button("Ping", EditorStyles.miniButton, GUILayout.Width(42)))
+                    {
+                        var targetObj = locks.ResolveObjectFromKey(entry.TargetKey);
+                        if (targetObj != null) EditorGUIUtility.PingObject(targetObj);
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+            }
+            else if (locks.LocalManualLocks.Count == 0)
+            {
+                EditorGUILayout.LabelField("Lock AnimatorControllers, Materials, or GameObjects to warn teammates.", EditorStyles.miniLabel);
             }
 
             EditorGUILayout.EndVertical();
@@ -561,7 +780,9 @@ namespace VRCCollab.Editor.UI
             }
 
             CollabSettings.ShowSceneGizmos = EditorGUILayout.ToggleLeft("Show Peer Cameras & Selection Gizmos", CollabSettings.ShowSceneGizmos);
-            CollabSettings.ShowHierarchyBadges = EditorGUILayout.ToggleLeft("Show Hierarchy Selection Pills", CollabSettings.ShowHierarchyBadges);
+            CollabSettings.ShowHierarchyBadges = EditorGUILayout.ToggleLeft("Show Hierarchy Selection & Lock Pills", CollabSettings.ShowHierarchyBadges);
+            CollabSettings.AutoSoftLockOnSelect = EditorGUILayout.ToggleLeft("Auto Soft-Lock Selected Object / Asset", CollabSettings.AutoSoftLockOnSelect);
+            CollabSettings.ShowInspectorLockBanner = EditorGUILayout.ToggleLeft("Show Inspector Lock Warning Banner", CollabSettings.ShowInspectorLockBanner);
             CollabSettings.AutoReconnectOnDomainReload = EditorGUILayout.ToggleLeft("Auto-Resume on Domain Reload", CollabSettings.AutoReconnectOnDomainReload);
 
             EditorGUILayout.Space(4);

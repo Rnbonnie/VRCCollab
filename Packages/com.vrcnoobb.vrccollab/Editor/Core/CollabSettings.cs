@@ -111,6 +111,30 @@ namespace VRCCollab.Editor.Core
             set => EditorPrefs.SetBool(PrefPrefix + "ShowHierarchyBadges", value);
         }
 
+        public static bool AutoSoftLockOnSelect
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "AutoSoftLockOnSelect", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "AutoSoftLockOnSelect", value);
+        }
+
+        public static bool ShowInspectorLockBanner
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "ShowInspectorLockBanner", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "ShowInspectorLockBanner", value);
+        }
+
+        public static bool HostRequireApproval
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "HostRequireApproval", false);
+            set => EditorPrefs.SetBool(PrefPrefix + "HostRequireApproval", value);
+        }
+
+        public static bool HostDefaultReadOnly
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "HostDefaultReadOnly", false);
+            set => EditorPrefs.SetBool(PrefPrefix + "HostDefaultReadOnly", value);
+        }
+
         public static float TransformSendRateHz
         {
             get => EditorPrefs.GetFloat(PrefPrefix + "TransformRateHz", 25f);
@@ -199,6 +223,12 @@ namespace VRCCollab.Editor.Core
             set => SessionState.SetString(SessionPrefix + "Role", value ?? "");
         }
 
+        public static string SessionPermission
+        {
+            get => SessionState.GetString(SessionPrefix + "Permission", "editor");
+            set => SessionState.SetString(SessionPrefix + "Permission", value ?? "editor");
+        }
+
         public static string SessionHostPeerId
         {
             get => SessionState.GetString(SessionPrefix + "HostPeerId", "");
@@ -225,6 +255,7 @@ namespace VRCCollab.Editor.Core
             SessionPeerId = "";
             SessionResumeToken = "";
             SessionRole = "";
+            SessionPermission = "editor";
             SessionHostPeerId = "";
             SessionLastSeq = 0;
             SessionNetIdMapJson = "";

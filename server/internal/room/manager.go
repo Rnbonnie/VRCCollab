@@ -51,24 +51,24 @@ func NewWithBlobs(cfg Config, store *blob.Store) *Manager {
 
 // AuthenticatePeer accepts a disconnected peer only during its resume window.
 func (m *Manager) AuthenticatePeer(roomID, peerID, resumeToken string) (existsRoom bool, ok bool) {
-	_, existsRoom, ok = m.PeerBlobs(roomID, peerID, resumeToken)
+	_, _, existsRoom, ok = m.PeerBlobs(roomID, peerID, resumeToken)
 	return existsRoom, ok
 }
 
-// PeerBlobs binds authentication and storage lookup to the same room lifetime.
-func (m *Manager) PeerBlobs(roomID, peerID, resumeToken string) (files *blob.Room, existsRoom, ok bool) {
+// PeerBlobs binds authentication, edit permissions, and storage lookup to the same room lifetime.
+func (m *Manager) PeerBlobs(roomID, peerID, resumeToken string) (files *blob.Room, canEdit, existsRoom, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.rooms[roomID]
 	if r == nil {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	who := r.peers[peerID]
 	if who == nil || (who.session == nil && !time.Now().Before(who.expires)) ||
 		subtle.ConstantTimeCompare([]byte(who.token), []byte(resumeToken)) != 1 {
-		return nil, true, false
+		return nil, false, true, false
 	}
-	return r.blobs, true, true
+	return r.blobs, who.canEdit(), true, true
 }
 
 func (m *Manager) Counts() (rooms, peers int) {
@@ -118,6 +118,7 @@ func (m *Manager) finishClose(r *room) {
 type Session struct {
 	manager *Manager
 	peer    *peer
+	pending *pendingJoin
 	out     chan []p.Envelope
 	abort   chan struct{}
 	closed  bool
@@ -184,8 +185,8 @@ func (s *Session) Handle(data []byte) {
 	}
 	switch e.Type {
 	case p.CreateRoom, p.JoinRoom, p.ResumeSession:
-		if s.peer != nil {
-			s.fail(e.RoomID, "unauthorized", "Already in a room")
+		if s.peer != nil || s.pending != nil {
+			s.fail(e.RoomID, "unauthorized", "Already in a room or awaiting approval")
 			return
 		}
 		switch v := dto.(type) {
@@ -209,11 +210,20 @@ func (s *Session) Handle(data []byte) {
 			s.fail(e.RoomID, "unauthorized", "Join this room first")
 			return
 		}
-		if e.Type == p.LeaveRoom {
+		switch e.Type {
+		case p.LeaveRoom:
 			closed = s.leave()
-			return
+		case p.JoinDecision:
+			s.handleJoinDecision(*dto.(*p.JoinDecisionPayload))
+		case p.SetPeerPermission:
+			s.handleSetPeerPermission(*dto.(*p.SetPeerPermissionPayload))
+		case p.KickPeer:
+			s.handleKickPeer(*dto.(*p.KickPeerPayload))
+		case p.RoomSettingsUpdate:
+			s.handleRoomSettingsUpdate(*dto.(*p.RoomSettingsPayload))
+		default:
+			s.relay(e, dto)
 		}
-		s.relay(e, dto)
 	}
 }
 
@@ -224,6 +234,14 @@ func (s *Session) Disconnect() {
 	defer m.mu.Unlock()
 	delete(m.sessions, s)
 	s.finish()
+	if s.pending != nil {
+		pj := s.pending
+		s.pending = nil
+		if pj.room != nil && pj.room.pending != nil {
+			delete(pj.room.pending, pj.id)
+		}
+		return
+	}
 	if s.peer == nil {
 		return
 	}

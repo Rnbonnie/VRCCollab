@@ -1,9 +1,9 @@
 {
   "name": "com.vrcnoobb.vrccollab",
   "displayName": "VRCCollab",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "unity": "2022.3",
-  "description": "Real-time collaborative Unity Editor plugin for VRChat avatar creation (Hierarchy, Transforms, Components, lilToon & Poiyomi live materials, Presence).",
+  "description": "Real-time collaborative Unity Editor plugin for VRChat avatar creation (Hierarchy, Transforms, Components, lilToon & Poiyomi live materials, Scoped Asset Sync, Presence, Permissions & Soft Locks).",
   "keywords": [
     "vrchat",
     "avatar",

@@ -36,11 +36,19 @@ func (s *Session) relay(e p.Envelope, dto any) {
 
 	switch {
 	case p.IsMutation(e.Type):
+		if !who.canEdit() {
+			s.fail(r.id, "read_only", "Read-only viewer cannot send edits")
+			return
+		}
 		e.TargetID = ""
 		e = r.history.append(e)
 		r.broadcast(who, e)
 		s.send(p.Control(p.OpAck, r.id, p.OpAckPayload{Seq: e.Seq}))
 	case p.IsPresence(e.Type):
+		if sl, ok := dto.(*p.SoftLockPayload); ok && sl.Locked && !who.canEdit() {
+			s.fail(r.id, "read_only", "Read-only viewer cannot acquire locks")
+			return
+		}
 		e.TargetID = ""
 		r.broadcast(who, e)
 	case p.IsRoutedSync(e.Type):

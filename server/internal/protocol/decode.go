@@ -26,6 +26,14 @@ func DecodeClient(data []byte) (Envelope, any, bool) {
 		dto = new(ResumeSessionPayload)
 	case LeaveRoom:
 		dto = new(LeaveRoomPayload)
+	case JoinDecision:
+		dto = new(JoinDecisionPayload)
+	case SetPeerPermission:
+		dto = new(SetPeerPermissionPayload)
+	case KickPeer:
+		dto = new(KickPeerPayload)
+	case RoomSettingsUpdate:
+		dto = new(RoomSettingsPayload)
 	case Ping:
 		dto = new(PingPayload)
 	case PresenceUpdate:

@@ -506,3 +506,117 @@ Endpoints:
    - Streams file bytes with `Content-Type: application/octet-stream` and `Content-Length`.
    - Returns `404 Not Found` if absent.
 
+---
+
+## 7. Stage 3: Permissions (Read-Only Viewers), Host Join Approval, Moderation & Soft Locks
+
+All Stage 3 additions are backward compatible with Stage 1 & Stage 2 clients (omitted fields fall back to `requireApproval: false`, `defaultPermission: "editor"`).
+
+### 7.1 Permission Model
+
+Every peer has a `permission` string inside `PeerInfo`:
+- `"host"` — Room creator (full editing + room moderation).
+- `"editor"` — Guest with full collaborative editing privileges.
+- `"viewer"` — Read-only Guest. Receives snapshots, live edits, presence, and can download blobs (`GET`/`HEAD`), but CANNOT mutate scene/assets:
+  - Any mutation op (`go_*`, `transform_update`, `component_*`, `property_patch`, `material_patch`, `asset_updated`, `asset_deleted`) from a `"viewer"` is rejected by the relay with `error` (`code: "read_only"`).
+  - `soft_lock` with `locked: true` from a `"viewer"` is rejected with `error` (`code: "read_only"`).
+  - `PUT /rooms/{roomId}/blobs/{sha256}` from a `"viewer"` is rejected with `403 Forbidden`.
+
+### 7.2 Extended Room Fields
+
+- `CreateRoomPayload` accepts optional:
+  - `requireApproval` (`bool`, default `false`)
+  - `defaultPermission` (`string`: `"editor"` or `"viewer"`, default `"editor"`)
+- `RoomCreatedPayload`, `RoomJoinedPayload`, `SessionResumedPayload` include:
+  - `permission` (`string`: `"host"|"editor"|"viewer"`)
+  - `requireApproval` (`bool`)
+  - `defaultPermission` (`string`)
+
+### 7.3 New Control Messages (`seq = 0`, never buffered)
+
+#### `join_pending` (S -> Pending Guest)
+Sent instead of `room_joined` when the target room has `requireApproval: true`.
+```json
+{
+  "roomId": "VRC-7K9P-2X",
+  "requestId": "jr_abc123",
+  "message": "Waiting for Host approval..."
+}
+```
+
+#### `join_request` (S -> Host)
+```json
+{
+  "requestId": "jr_abc123",
+  "displayName": "Bob",
+  "color": "#FF6B6B",
+  "unityVersion": "2022.3.22f1",
+  "projectName": "AvatarProject"
+}
+```
+
+#### `join_decision` (Host -> S)
+```json
+{
+  "requestId": "jr_abc123",
+  "approved": true,
+  "permission": "editor",
+  "reason": ""
+}
+```
+- If `approved: true`, the relay attaches the waiting Guest with `permission` (`"editor"` or `"viewer"`, defaulting to room's `defaultPermission`), sends `room_joined` to the Guest, and broadcasts `peer_joined` to the room.
+- If `approved: false`, the relay sends `error` (`code: "join_denied"`) to the waiting Guest and closes their connection.
+
+#### `set_peer_permission` (Host -> S)
+```json
+{
+  "targetPeerId": "p_def456",
+  "permission": "viewer"
+}
+```
+
+#### `peer_permission_changed` (S -> all room peers)
+```json
+{
+  "peerId": "p_def456",
+  "permission": "viewer"
+}
+```
+
+#### `kick_peer` (Host -> S)
+```json
+{
+  "targetPeerId": "p_def456",
+  "reason": "Removed by Host"
+}
+```
+- Immediately deletes the peer from the room (no resume grace period), sends `error` (`code: "kicked"`) to the kicked peer, closes their WebSocket, and broadcasts `peer_left` (`reason: "kicked"`).
+
+#### `room_settings_update` (Host -> S) & `room_settings` (S -> all room peers)
+```json
+{
+  "requireApproval": true,
+  "defaultPermission": "viewer"
+}
+```
+
+### 7.4 Enhanced `soft_lock` Payload
+
+Backward-compatible optional fields added to `soft_lock` (`seq = 0`, ephemeral broadcast):
+```json
+{
+  "peerId": "p_abc123",
+  "displayName": "Alice",
+  "color": "#4EA1FF",
+  "targetKey": "asset:a1b2c3...",
+  "targetLabel": "FX_Avatar.controller",
+  "locked": true,
+  "explicitLock": true
+}
+```
+- `targetKey` convention:
+  - `go:<netId>` for scene GameObjects
+  - `asset:<assetGuid>` for Materials, AnimatorControllers, Clips, ExpressionsMenu/Parameters, Prefabs
+- Clients automatically release all locks owned by a peer upon `peer_left` or permission downgrade to `"viewer"`.
+
+

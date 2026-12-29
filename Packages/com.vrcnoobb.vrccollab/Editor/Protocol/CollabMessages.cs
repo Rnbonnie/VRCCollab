@@ -11,11 +11,19 @@ namespace VRCCollab.Editor.Protocol
         public const string JoinRoom = "join_room";
         public const string ResumeSession = "resume_session";
         public const string LeaveRoom = "leave_room";
+        public const string JoinDecision = "join_decision";
+        public const string SetPeerPermission = "set_peer_permission";
+        public const string KickPeer = "kick_peer";
+        public const string RoomSettingsUpdate = "room_settings_update";
         public const string Ping = "ping";
 
         // Control (Server -> Client)
         public const string RoomCreated = "room_created";
         public const string RoomJoined = "room_joined";
+        public const string JoinPending = "join_pending";
+        public const string JoinRequest = "join_request";
+        public const string PeerPermissionChanged = "peer_permission_changed";
+        public const string RoomSettings = "room_settings";
         public const string SessionResumed = "session_resumed";
         public const string PeerJoined = "peer_joined";
         public const string PeerLeft = "peer_left";
@@ -50,6 +58,13 @@ namespace VRCCollab.Editor.Protocol
         public const string MaterialPatch = "material_patch";
         public const string AssetUpdated = "asset_updated";
         public const string AssetDeleted = "asset_deleted";
+    }
+
+    public static class PeerPermissions
+    {
+        public const string Host = "host";
+        public const string Editor = "editor";
+        public const string Viewer = "viewer";
     }
 
     [Serializable]
@@ -89,6 +104,7 @@ namespace VRCCollab.Editor.Protocol
         public string displayName = "";
         public string color = "#4EA1FF";
         public string role = "guest";
+        public string permission = "editor";
         public bool online = true;
         public string unityVersion = "";
         public string projectName = "";
@@ -101,6 +117,8 @@ namespace VRCCollab.Editor.Protocol
         public string color = "#4EA1FF";
         public string unityVersion = "";
         public string projectName = "";
+        public bool requireApproval;
+        public string defaultPermission = "editor";
     }
 
     [Serializable]
@@ -110,6 +128,9 @@ namespace VRCCollab.Editor.Protocol
         public string peerId = "";
         public string resumeToken = "";
         public string role = "host";
+        public string permission = "host";
+        public bool requireApproval;
+        public string defaultPermission = "editor";
         public long currentSeq;
         public List<PeerInfo> peers = new List<PeerInfo>();
     }
@@ -131,9 +152,67 @@ namespace VRCCollab.Editor.Protocol
         public string peerId = "";
         public string resumeToken = "";
         public string role = "guest";
+        public string permission = "editor";
+        public bool requireApproval;
+        public string defaultPermission = "editor";
         public string hostPeerId = "";
         public long currentSeq;
         public List<PeerInfo> peers = new List<PeerInfo>();
+    }
+
+    [Serializable]
+    public class JoinPendingPayload
+    {
+        public string roomId = "";
+        public string requestId = "";
+        public string message = "";
+    }
+
+    [Serializable]
+    public class JoinRequestPayload
+    {
+        public string requestId = "";
+        public string displayName = "";
+        public string color = "#FF6B6B";
+        public string unityVersion = "";
+        public string projectName = "";
+    }
+
+    [Serializable]
+    public class JoinDecisionPayload
+    {
+        public string requestId = "";
+        public bool approved;
+        public string permission = "editor";
+        public string reason = "";
+    }
+
+    [Serializable]
+    public class SetPeerPermissionPayload
+    {
+        public string targetPeerId = "";
+        public string permission = "editor";
+    }
+
+    [Serializable]
+    public class PeerPermissionChangedPayload
+    {
+        public string peerId = "";
+        public string permission = "editor";
+    }
+
+    [Serializable]
+    public class KickPeerPayload
+    {
+        public string targetPeerId = "";
+        public string reason = "";
+    }
+
+    [Serializable]
+    public class RoomSettingsPayload
+    {
+        public bool requireApproval;
+        public string defaultPermission = "editor";
     }
 
     [Serializable]
@@ -151,6 +230,9 @@ namespace VRCCollab.Editor.Protocol
         public string roomId = "";
         public string peerId = "";
         public string role = "";
+        public string permission = "editor";
+        public bool requireApproval;
+        public string defaultPermission = "editor";
         public string hostPeerId = "";
         public long currentSeq;
         public bool needSnapshot;
@@ -224,7 +306,9 @@ namespace VRCCollab.Editor.Protocol
         public string displayName = "";
         public string color = "#4EA1FF";
         public string targetKey = "";
+        public string targetLabel = "";
         public bool locked;
+        public bool explicitLock;
     }
 
     [Serializable]

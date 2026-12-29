@@ -15,6 +15,7 @@ namespace VRCCollab.Editor.Core
         Offline,
         Connecting,
         Joining,
+        WaitingApproval,
         Connected,
         Reconnecting
     }
@@ -46,6 +47,7 @@ namespace VRCCollab.Editor.Core
         private readonly HierarchySyncHandler _hierarchySync;
         private readonly SceneSnapshotSerializer _snapshotSerializer;
         private readonly PresenceTracker _presenceTracker;
+        private readonly SoftLockManager _softLocks;
         private readonly ScenePresenceOverlay _sceneOverlay;
         private readonly HierarchyPresenceGui _hierarchyGui;
         private readonly VpmCompatibilityChecker _vpmChecker;
@@ -53,6 +55,7 @@ namespace VRCCollab.Editor.Core
         private readonly LocalRelayServerManager _localRelay;
 
         private readonly Dictionary<string, PeerInfo> _peers = new Dictionary<string, PeerInfo>();
+        private readonly List<JoinRequestPayload> _pendingJoinRequests = new List<JoinRequestPayload>();
         private readonly Queue<Envelope> _pendingOpsDuringSnapshot = new Queue<Envelope>();
         private readonly List<string> _activityLog = new List<string>(128);
 
@@ -66,18 +69,24 @@ namespace VRCCollab.Editor.Core
         public string RoomId { get; private set; } = "";
         public string PeerId { get; private set; } = "";
         public string Role { get; private set; } = "";
+        public string MyPermission { get; private set; } = PeerPermissions.Editor;
+        public bool RoomRequireApproval { get; private set; }
+        public string RoomDefaultPermission { get; private set; } = PeerPermissions.Editor;
         public string HostPeerId { get; private set; } = "";
         public bool HostOnline { get; private set; } = true;
         public long LastSeq { get; private set; }
         public long LastRttMs { get; private set; } = -1;
         public string LastError { get; private set; } = "";
         public bool IsHost => Role == "host";
+        public bool CanEdit => MyPermission != PeerPermissions.Viewer;
         public bool IsConnected => Status == SessionStatus.Connected;
         public bool IsPausedForPlayOrBuild => _isPausedForPlayOrBuild;
 
         public IReadOnlyDictionary<string, PeerInfo> Peers => _peers;
+        public IReadOnlyList<JoinRequestPayload> PendingJoinRequests => _pendingJoinRequests;
         public IReadOnlyList<string> ActivityLog => _activityLog;
         public PresenceTracker Presence => _presenceTracker;
+        public SoftLockManager SoftLocks => _softLocks;
         public NetIdRegistry Registry => _registry;
         public VpmCompatibilityChecker VpmChecker => _vpmChecker;
         public AssetSyncHandler AssetSync => _assetSync;
@@ -101,8 +110,9 @@ namespace VRCCollab.Editor.Core
             _hierarchySync = new HierarchySyncHandler(_registry, _propertySync, _transformSync, _materialSync, SendMutation, AddLog);
             _snapshotSerializer = new SceneSnapshotSerializer(_registry, _hierarchySync, _propertySync, _materialSync, AddLog);
             _presenceTracker = new PresenceTracker(_registry, SendPresence);
-            _sceneOverlay = new ScenePresenceOverlay(_presenceTracker, _registry);
-            _hierarchyGui = new HierarchyPresenceGui(_presenceTracker);
+            _softLocks = new SoftLockManager(_registry, SendSoftLock, FocusOnPeerCamera, NotifyChanged);
+            _sceneOverlay = new ScenePresenceOverlay(_presenceTracker, _registry, _softLocks);
+            _hierarchyGui = new HierarchyPresenceGui(_presenceTracker, _softLocks);
             _vpmChecker = new VpmCompatibilityChecker();
             _assetSync = new AssetSyncHandler(
                 SendRouted,
@@ -129,6 +139,7 @@ namespace VRCCollab.Editor.Core
             Undo.postprocessModifications += OnUndoPostprocess;
             SceneView.duringSceneGui += _sceneOverlay.OnSceneGUI;
             EditorApplication.hierarchyWindowItemOnGUI += _hierarchyGui.OnHierarchyWindowItemOnGUI;
+            UnityEditor.Editor.finishedDefaultHeaderGUI += _softLocks.OnFinishedDefaultHeaderGUI;
 
             // Seamless Domain Reload recovery
             if (CollabSettings.AutoReconnectOnDomainReload &&
@@ -213,6 +224,7 @@ namespace VRCCollab.Editor.Core
         {
             if (sendLeave && _ws.State == ConnectionState.Connected && !string.IsNullOrEmpty(RoomId))
             {
+                _softLocks.ReleaseAllLocalLocks(PeerId);
                 SendEnvelope(Envelope.Create(MessageTypes.LeaveRoom, RoomId, PeerId, new LeaveRoomPayload()));
             }
 
@@ -224,13 +236,18 @@ namespace VRCCollab.Editor.Core
             RoomId = "";
             PeerId = "";
             Role = "";
+            MyPermission = PeerPermissions.Editor;
+            RoomRequireApproval = false;
+            RoomDefaultPermission = PeerPermissions.Editor;
             HostPeerId = "";
             HostOnline = true;
             LastSeq = 0;
             LastRttMs = -1;
 
             _peers.Clear();
+            _pendingJoinRequests.Clear();
             _presenceTracker.Clear();
+            _softLocks.Clear();
             _pendingOpsDuringSnapshot.Clear();
             _snapshotSerializer.ResetIncoming();
             _transformSync.Clear();
@@ -246,6 +263,86 @@ namespace VRCCollab.Editor.Core
             NotifyChanged();
         }
 
+        // ---- Stage 3: Host Moderation & Soft Lock APIs ----
+
+        public void ApproveJoinRequest(string requestId, string permission)
+        {
+            if (!IsConnected || !IsHost || string.IsNullOrEmpty(requestId)) return;
+            RemovePendingJoinRequest(requestId);
+            string perm = permission == PeerPermissions.Viewer ? PeerPermissions.Viewer : PeerPermissions.Editor;
+            SendEnvelope(Envelope.Create(MessageTypes.JoinDecision, RoomId, PeerId, new JoinDecisionPayload
+            {
+                requestId = requestId,
+                approved = true,
+                permission = perm,
+                reason = ""
+            }));
+            AddLog($"Approved join request as {perm}.");
+            NotifyChanged();
+        }
+
+        public void DenyJoinRequest(string requestId, string reason = "Host declined your join request")
+        {
+            if (!IsConnected || !IsHost || string.IsNullOrEmpty(requestId)) return;
+            RemovePendingJoinRequest(requestId);
+            SendEnvelope(Envelope.Create(MessageTypes.JoinDecision, RoomId, PeerId, new JoinDecisionPayload
+            {
+                requestId = requestId,
+                approved = false,
+                permission = PeerPermissions.Viewer,
+                reason = reason ?? ""
+            }));
+            AddLog("Declined join request.");
+            NotifyChanged();
+        }
+
+        public void SetPeerPermission(string targetPeerId, string permission)
+        {
+            if (!IsConnected || !IsHost || string.IsNullOrEmpty(targetPeerId) || targetPeerId == PeerId) return;
+            string perm = permission == PeerPermissions.Viewer ? PeerPermissions.Viewer : PeerPermissions.Editor;
+            SendEnvelope(Envelope.Create(MessageTypes.SetPeerPermission, RoomId, PeerId, new SetPeerPermissionPayload
+            {
+                targetPeerId = targetPeerId,
+                permission = perm
+            }));
+        }
+
+        public void KickPeer(string targetPeerId, string reason = "Removed by Host")
+        {
+            if (!IsConnected || !IsHost || string.IsNullOrEmpty(targetPeerId) || targetPeerId == PeerId) return;
+            SendEnvelope(Envelope.Create(MessageTypes.KickPeer, RoomId, PeerId, new KickPeerPayload
+            {
+                targetPeerId = targetPeerId,
+                reason = reason ?? ""
+            }));
+        }
+
+        public void UpdateRoomSettings(bool requireApproval, string defaultPermission)
+        {
+            if (!IsConnected || !IsHost) return;
+            string perm = defaultPermission == PeerPermissions.Viewer ? PeerPermissions.Viewer : PeerPermissions.Editor;
+            SendEnvelope(Envelope.Create(MessageTypes.RoomSettingsUpdate, RoomId, PeerId, new RoomSettingsPayload
+            {
+                requireApproval = requireApproval,
+                defaultPermission = perm
+            }));
+        }
+
+        public void ToggleManualLockOnSelection()
+        {
+            if (!IsConnected) return;
+            if (_softLocks.ToggleManualLock(Selection.activeObject, PeerId, CanEdit, out string msg))
+                AddLog($"[Lock] {msg}");
+            else if (!string.IsNullOrEmpty(msg))
+                AddLog($"[Lock] {msg}");
+        }
+
+        public void ReleaseManualLock(string targetKey)
+        {
+            if (!IsConnected) return;
+            _softLocks.ReleaseManualLock(targetKey, PeerId);
+        }
+
         public void PushScopedAssetsNow()
         {
             if (!IsConnected || !IsHost) return;
@@ -254,7 +351,7 @@ namespace VRCCollab.Editor.Core
 
         public void OnLocalAssetsPostprocessed(string[] importedAssets, string[] deletedAssets)
         {
-            if (!IsConnected || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
+            if (!IsConnected || !CanEdit || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
                 return;
             _assetSync.OnLocalAssetsPostprocessed(
                 importedAssets,
@@ -279,7 +376,7 @@ namespace VRCCollab.Editor.Core
 
         public void ForceSyncSelectedMaterials()
         {
-            if (!IsConnected) return;
+            if (!IsConnected || !CanEdit) return;
             var mats = new HashSet<Material>();
             foreach (var obj in Selection.objects)
             {
@@ -326,6 +423,7 @@ namespace VRCCollab.Editor.Core
             RoomId = CollabSettings.SessionRoomId;
             PeerId = CollabSettings.SessionPeerId;
             Role = CollabSettings.SessionRole;
+            MyPermission = CollabSettings.SessionPermission;
             HostPeerId = CollabSettings.SessionHostPeerId;
             LastSeq = CollabSettings.SessionLastSeq;
 
@@ -347,6 +445,7 @@ namespace VRCCollab.Editor.Core
             {
                 CollabSettings.SessionActive = true;
                 CollabSettings.SessionLastSeq = LastSeq;
+                CollabSettings.SessionPermission = MyPermission;
                 _registry.SaveToSessionState();
             }
             // Close socket cleanly without sending leave_room so relay triggers the 60s Domain Reload grace period!
@@ -387,19 +486,20 @@ namespace VRCCollab.Editor.Core
             if (IsConnected && !_isPausedForPlayOrBuild)
             {
                 _propertySync.PrimeSelectionCache();
+                _softLocks.OnSelectionChanged(PeerId, CanEdit);
             }
         }
 
         private void OnObjectChangesPublished(ref ObjectChangeEventStream stream)
         {
-            if (!IsConnected || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
+            if (!IsConnected || !CanEdit || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
                 return;
             _hierarchySync.OnObjectChangesPublished(ref stream);
         }
 
         private UndoPropertyModification[] OnUndoPostprocess(UndoPropertyModification[] modifications)
         {
-            if (IsConnected && !_isPausedForPlayOrBuild && !BuildPipeline.isBuildingPlayer && !_snapshotSerializer.IsReceivingSnapshot)
+            if (IsConnected && CanEdit && !_isPausedForPlayOrBuild && !BuildPipeline.isBuildingPlayer && !_snapshotSerializer.IsReceivingSnapshot)
             {
                 _transformSync.OnUndoPostprocess(modifications);
                 _propertySync.OnUndoPostprocess(modifications);
@@ -443,8 +543,11 @@ namespace VRCCollab.Editor.Core
                 return;
 
             _transformSync.Tick(now);
-            _propertySync.Tick(now);
-            _materialSync.Tick(now);
+            if (CanEdit)
+            {
+                _propertySync.Tick(now);
+                _materialSync.Tick(now);
+            }
             _presenceTracker.Tick(now, PeerId);
         }
 
@@ -464,7 +567,9 @@ namespace VRCCollab.Editor.Core
                         displayName = CollabSettings.DisplayName,
                         color = CollabSettings.PeerColorHex,
                         unityVersion = Application.unityVersion,
-                        projectName = projectName
+                        projectName = projectName,
+                        requireApproval = CollabSettings.HostRequireApproval,
+                        defaultPermission = CollabSettings.HostDefaultReadOnly ? PeerPermissions.Viewer : PeerPermissions.Editor
                     }));
                     break;
 
@@ -536,6 +641,72 @@ namespace VRCCollab.Editor.Core
                     HandleRoomJoined(JsonUtility.FromJson<RoomJoinedPayload>(env.payload));
                     break;
 
+                case MessageTypes.JoinPending:
+                {
+                    var jp = JsonUtility.FromJson<JoinPendingPayload>(env.payload);
+                    RoomId = jp != null && !string.IsNullOrEmpty(jp.roomId) ? jp.roomId : _pendingJoinRoomId;
+                    Status = SessionStatus.WaitingApproval;
+                    AddLog(jp != null && !string.IsNullOrEmpty(jp.message) ? jp.message : "Waiting for Host approval...");
+                    NotifyChanged();
+                    break;
+                }
+
+                case MessageTypes.JoinRequest:
+                {
+                    var jr = JsonUtility.FromJson<JoinRequestPayload>(env.payload);
+                    if (jr != null && !string.IsNullOrEmpty(jr.requestId))
+                    {
+                        RemovePendingJoinRequest(jr.requestId);
+                        _pendingJoinRequests.Add(jr);
+                        AddLog($"Join request from {jr.displayName} (Unity {jr.unityVersion}).");
+                        NotifyChanged();
+                    }
+                    break;
+                }
+
+                case MessageTypes.PeerPermissionChanged:
+                {
+                    var pc = JsonUtility.FromJson<PeerPermissionChangedPayload>(env.payload);
+                    if (pc != null && !string.IsNullOrEmpty(pc.peerId))
+                    {
+                        if (_peers.TryGetValue(pc.peerId, out var info))
+                            info.permission = pc.permission;
+
+                        if (pc.peerId == PeerId)
+                        {
+                            MyPermission = string.IsNullOrEmpty(pc.permission) ? PeerPermissions.Editor : pc.permission;
+                            CollabSettings.SessionPermission = MyPermission;
+                            if (!CanEdit)
+                                _softLocks.ReleaseAllLocalLocks(PeerId);
+                            else
+                                _softLocks.OnSelectionChanged(PeerId, CanEdit);
+                            AddLog($"Your permission changed to {MyPermission.ToUpperInvariant()}.");
+                        }
+                        else
+                        {
+                            if (pc.permission == PeerPermissions.Viewer)
+                                _softLocks.RemovePeerLocks(pc.peerId);
+                            string name = _peers.TryGetValue(pc.peerId, out var pi) ? pi.displayName : pc.peerId;
+                            AddLog($"{name} is now {pc.permission}.");
+                        }
+                        NotifyChanged();
+                    }
+                    break;
+                }
+
+                case MessageTypes.RoomSettings:
+                {
+                    var rs = JsonUtility.FromJson<RoomSettingsPayload>(env.payload);
+                    if (rs != null)
+                    {
+                        RoomRequireApproval = rs.requireApproval;
+                        RoomDefaultPermission = string.IsNullOrEmpty(rs.defaultPermission) ? PeerPermissions.Editor : rs.defaultPermission;
+                        AddLog($"Room settings updated: approval={(RoomRequireApproval ? "ON" : "OFF")}, default={RoomDefaultPermission}.");
+                        NotifyChanged();
+                    }
+                    break;
+                }
+
                 case MessageTypes.SessionResumed:
                     HandleSessionResumed(JsonUtility.FromJson<SessionResumedPayload>(env.payload));
                     break;
@@ -545,15 +716,18 @@ namespace VRCCollab.Editor.Core
                     var pj = JsonUtility.FromJson<PeerJoinedPayload>(env.payload);
                     if (pj?.peer != null && !string.IsNullOrEmpty(pj.peer.peerId))
                     {
+                        if (string.IsNullOrEmpty(pj.peer.permission))
+                            pj.peer.permission = pj.peer.role == "host" ? PeerPermissions.Host : PeerPermissions.Editor;
                         _peers[pj.peer.peerId] = pj.peer;
-                        AddLog($"{pj.peer.displayName} joined ({pj.peer.role}).");
+                        AddLog($"{pj.peer.displayName} joined ({pj.peer.permission}).");
                         if (!string.IsNullOrEmpty(pj.peer.unityVersion) && pj.peer.unityVersion != Application.unityVersion)
                         {
                             AddLog($"Warning: {pj.peer.displayName} uses Unity {pj.peer.unityVersion} (local: {Application.unityVersion}).");
                         }
 
-                        // Send our VPM manifest to the newcomer
+                        // Send our VPM manifest & re-broadcast active soft locks to the newcomer
                         SendLocalVpmManifest(pj.peer.peerId);
+                        _softLocks.RebroadcastLocalLocks(PeerId, CanEdit);
 
                         // Host auto-syncs scoped avatar/scene assets to joining guests
                         if (IsHost && CollabSettings.AutoSyncAssetsOnJoin && pj.peer.peerId != PeerId)
@@ -574,6 +748,7 @@ namespace VRCCollab.Editor.Core
                         string name = _peers.TryGetValue(pl.peerId, out var info) ? info.displayName : pl.peerId;
                         _peers.Remove(pl.peerId);
                         _presenceTracker.RemovePeer(pl.peerId);
+                        _softLocks.RemovePeerLocks(pl.peerId);
                         _vpmChecker.RemovePeer(pl.peerId);
                         AddLog($"{name} left ({pl.reason}).");
                         NotifyChanged();
@@ -621,7 +796,9 @@ namespace VRCCollab.Editor.Core
                     string msg = err != null ? $"{err.code}: {err.message}" : "Unknown error";
                     LastError = msg;
                     AddLog($"Server error: {msg}");
-                    if (err != null && (err.code == "invalid_resume" || err.code == "host_timeout" || err.code == "room_not_found" || err.code == "room_full"))
+                    if (err != null && (err.code == "invalid_resume" || err.code == "host_timeout" ||
+                        err.code == "room_not_found" || err.code == "room_full" ||
+                        err.code == "kicked" || err.code == "join_denied"))
                     {
                         Disconnect(sendLeave: false);
                         LastError = msg;
@@ -634,6 +811,13 @@ namespace VRCCollab.Editor.Core
                 {
                     var p = JsonUtility.FromJson<PresenceUpdatePayload>(env.payload);
                     _presenceTracker.OnRemotePresence(p, env.senderId);
+                    break;
+                }
+
+                case MessageTypes.SoftLock:
+                {
+                    var sl = JsonUtility.FromJson<SoftLockPayload>(env.payload);
+                    _softLocks.OnRemoteSoftLock(sl, env.senderId);
                     break;
                 }
 
@@ -711,6 +895,9 @@ namespace VRCCollab.Editor.Core
             RoomId = p.roomId;
             PeerId = p.peerId;
             Role = "host";
+            MyPermission = PeerPermissions.Host;
+            RoomRequireApproval = p.requireApproval;
+            RoomDefaultPermission = string.IsNullOrEmpty(p.defaultPermission) ? PeerPermissions.Editor : p.defaultPermission;
             HostPeerId = p.peerId;
             HostOnline = true;
             LastSeq = p.currentSeq;
@@ -720,6 +907,7 @@ namespace VRCCollab.Editor.Core
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
             _vpmChecker.CollectLocalManifest(PeerId);
+            _softLocks.OnSelectionChanged(PeerId, CanEdit);
             AddLog($"Hosted room {RoomId} as {CollabSettings.DisplayName}.");
             NotifyChanged();
         }
@@ -730,6 +918,9 @@ namespace VRCCollab.Editor.Core
             RoomId = p.roomId;
             PeerId = p.peerId;
             Role = p.role;
+            MyPermission = string.IsNullOrEmpty(p.permission) ? PeerPermissions.Editor : p.permission;
+            RoomRequireApproval = p.requireApproval;
+            RoomDefaultPermission = string.IsNullOrEmpty(p.defaultPermission) ? PeerPermissions.Editor : p.defaultPermission;
             HostPeerId = p.hostPeerId;
             HostOnline = true;
             LastSeq = p.currentSeq;
@@ -739,7 +930,8 @@ namespace VRCCollab.Editor.Core
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
             SendLocalVpmManifest("");
-            AddLog($"Joined room {RoomId} (Host: {HostPeerId}, seq={LastSeq}). Requesting snapshot...");
+            _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            AddLog($"Joined room {RoomId} as {MyPermission.ToUpperInvariant()} (Host: {HostPeerId}, seq={LastSeq}). Requesting snapshot...");
 
             // Request initial full snapshot from Host
             RequestSnapshotFromHost();
@@ -752,6 +944,11 @@ namespace VRCCollab.Editor.Core
             RoomId = p.roomId;
             PeerId = p.peerId;
             Role = p.role;
+            MyPermission = string.IsNullOrEmpty(p.permission)
+                ? (Role == "host" ? PeerPermissions.Host : PeerPermissions.Editor)
+                : p.permission;
+            RoomRequireApproval = p.requireApproval;
+            RoomDefaultPermission = string.IsNullOrEmpty(p.defaultPermission) ? PeerPermissions.Editor : p.defaultPermission;
             HostPeerId = p.hostPeerId;
             HostOnline = true;
             Status = SessionStatus.Connected;
@@ -759,7 +956,8 @@ namespace VRCCollab.Editor.Core
 
             SyncPeerList(p.peers);
             SendLocalVpmManifest("");
-            AddLog($"Session resumed ({Role}) in {RoomId}. Replaying {p.replayedCount} missed ops.");
+            _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            AddLog($"Session resumed ({Role}/{MyPermission}) in {RoomId}. Replaying {p.replayedCount} missed ops.");
 
             if (p.needSnapshot && !IsHost)
             {
@@ -767,6 +965,15 @@ namespace VRCCollab.Editor.Core
                 RequestSnapshotFromHost();
             }
             NotifyChanged();
+        }
+
+        private void RemovePendingJoinRequest(string requestId)
+        {
+            for (int i = _pendingJoinRequests.Count - 1; i >= 0; i--)
+            {
+                if (_pendingJoinRequests[i].requestId == requestId)
+                    _pendingJoinRequests.RemoveAt(i);
+            }
         }
 
         private void SendLocalVpmManifest(string targetPeerId)
@@ -784,7 +991,11 @@ namespace VRCCollab.Editor.Core
                 {
                     var peer = list[i];
                     if (peer != null && !string.IsNullOrEmpty(peer.peerId))
+                    {
+                        if (string.IsNullOrEmpty(peer.permission))
+                            peer.permission = peer.role == "host" ? PeerPermissions.Host : PeerPermissions.Editor;
                         _peers[peer.peerId] = peer;
+                    }
                 }
             }
 
@@ -796,6 +1007,7 @@ namespace VRCCollab.Editor.Core
                     displayName = CollabSettings.DisplayName,
                     color = CollabSettings.PeerColorHex,
                     role = Role,
+                    permission = MyPermission,
                     online = true,
                     unityVersion = Application.unityVersion,
                     projectName = Application.productName
@@ -811,6 +1023,7 @@ namespace VRCCollab.Editor.Core
             CollabSettings.SessionPeerId = PeerId;
             CollabSettings.SessionResumeToken = resumeToken ?? "";
             CollabSettings.SessionRole = Role;
+            CollabSettings.SessionPermission = MyPermission;
             CollabSettings.SessionHostPeerId = HostPeerId;
             CollabSettings.SessionLastSeq = LastSeq;
         }
@@ -936,7 +1149,7 @@ namespace VRCCollab.Editor.Core
 
         private void SendMutation(string type, object payloadObj)
         {
-            if (!IsConnected || _isPausedForPlayOrBuild) return;
+            if (!IsConnected || !CanEdit || _isPausedForPlayOrBuild) return;
             SendEnvelope(Envelope.Create(type, RoomId, PeerId, payloadObj));
         }
 
@@ -944,6 +1157,13 @@ namespace VRCCollab.Editor.Core
         {
             if (!IsConnected) return;
             SendEnvelope(Envelope.Create(MessageTypes.PresenceUpdate, RoomId, PeerId, payload));
+        }
+
+        private void SendSoftLock(SoftLockPayload payload)
+        {
+            if (!IsConnected) return;
+            if (payload != null && payload.locked && !CanEdit) return;
+            SendEnvelope(Envelope.Create(MessageTypes.SoftLock, RoomId, PeerId, payload));
         }
 
         private void SendEnvelope(Envelope env)

@@ -1,6 +1,7 @@
 .gopath/
 .gocache/
 server/bin/
+dist/
 *.exe
 *.bin
 .DS_Store

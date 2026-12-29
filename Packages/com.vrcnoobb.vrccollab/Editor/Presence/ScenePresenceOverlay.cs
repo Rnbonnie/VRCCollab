@@ -12,18 +12,20 @@ namespace VRCCollab.Editor.Presence
     {
         private readonly PresenceTracker _tracker;
         private readonly NetIdRegistry _registry;
+        private readonly SoftLockManager _softLocks;
         private GUIStyle _badgeStyle;
 
-        public ScenePresenceOverlay(PresenceTracker tracker, NetIdRegistry registry)
+        public ScenePresenceOverlay(PresenceTracker tracker, NetIdRegistry registry, SoftLockManager softLocks)
         {
             _tracker = tracker;
             _registry = registry;
+            _softLocks = softLocks;
         }
 
         public void OnSceneGUI(SceneView sceneView)
         {
             if (!CollabSettings.ShowSceneGizmos) return;
-            if (_tracker.RemotePeers.Count == 0) return;
+            if (_tracker.RemotePeers.Count == 0 && (_softLocks == null || _softLocks.RemoteLocks.Count == 0)) return;
 
             EnsureStyle();
 
@@ -50,6 +52,20 @@ namespace VRCCollab.Editor.Presence
                     }
                 }
             }
+
+            if (_softLocks != null)
+            {
+                foreach (var entry in _softLocks.RemoteLocks.Values)
+                {
+                    if (!entry.ExplicitLock) continue;
+                    if (!entry.TargetKey.StartsWith("go:", System.StringComparison.Ordinal)) continue;
+                    var go = _registry.GetGameObject(entry.TargetKey.Substring(3));
+                    if (go == null) continue;
+                    DrawSelectionHighlight(go, entry.DisplayName, entry.Color);
+                    DrawPeerBadge(go.transform.position + Vector3.up * 0.16f, "[LOCK] " + entry.DisplayName, "", entry.Color);
+                }
+            }
+
             Handles.color = prevColor;
         }
 

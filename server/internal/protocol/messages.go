@@ -9,45 +9,60 @@ import (
 const Version = 1
 
 const (
-	CreateRoom      = "create_room"
-	RoomCreated     = "room_created"
-	JoinRoom        = "join_room"
-	RoomJoined      = "room_joined"
-	ResumeSession   = "resume_session"
-	SessionResumed  = "session_resumed"
-	LeaveRoom       = "leave_room"
-	PeerJoined      = "peer_joined"
-	PeerLeft        = "peer_left"
-	HostStatus      = "host_status"
-	OpAck           = "op_ack"
-	Ping            = "ping"
-	Pong            = "pong"
-	Error           = "error"
-	PresenceUpdate  = "presence_update"
-	SoftLock        = "soft_lock"
-	SnapshotRequest = "snapshot_request"
-	SnapshotChunk   = "snapshot_chunk"
-	VpmManifest     = "vpm_manifest"
-	AssetManifest   = "asset_manifest"
-	AssetNeed       = "asset_need"
-	AssetAvailable  = "asset_available"
-	AssetUpdated    = "asset_updated"
-	AssetDeleted    = "asset_deleted"
-	GoCreate        = "go_create"
-	GoDestroy       = "go_destroy"
-	GoReparent      = "go_reparent"
-	GoMeta          = "go_meta"
-	TransformUpdate = "transform_update"
-	ComponentAdd    = "component_add"
-	ComponentRemove = "component_remove"
-	PropertyPatch   = "property_patch"
-	MaterialPatch   = "material_patch"
+	CreateRoom            = "create_room"
+	RoomCreated           = "room_created"
+	JoinRoom              = "join_room"
+	RoomJoined            = "room_joined"
+	JoinPending           = "join_pending"
+	JoinRequest           = "join_request"
+	JoinDecision          = "join_decision"
+	SetPeerPermission     = "set_peer_permission"
+	PeerPermissionChanged = "peer_permission_changed"
+	KickPeer              = "kick_peer"
+	RoomSettingsUpdate    = "room_settings_update"
+	RoomSettings          = "room_settings"
+	ResumeSession         = "resume_session"
+	SessionResumed        = "session_resumed"
+	LeaveRoom             = "leave_room"
+	PeerJoined            = "peer_joined"
+	PeerLeft              = "peer_left"
+	HostStatus            = "host_status"
+	OpAck                 = "op_ack"
+	Ping                  = "ping"
+	Pong                  = "pong"
+	Error                 = "error"
+	PresenceUpdate        = "presence_update"
+	SoftLock              = "soft_lock"
+	SnapshotRequest       = "snapshot_request"
+	SnapshotChunk         = "snapshot_chunk"
+	VpmManifest           = "vpm_manifest"
+	AssetManifest         = "asset_manifest"
+	AssetNeed             = "asset_need"
+	AssetAvailable        = "asset_available"
+	AssetUpdated          = "asset_updated"
+	AssetDeleted          = "asset_deleted"
+	GoCreate              = "go_create"
+	GoDestroy             = "go_destroy"
+	GoReparent            = "go_reparent"
+	GoMeta                = "go_meta"
+	TransformUpdate       = "transform_update"
+	ComponentAdd          = "component_add"
+	ComponentRemove       = "component_remove"
+	PropertyPatch         = "property_patch"
+	MaterialPatch         = "material_patch"
+)
+
+const (
+	PermHost   = "host"
+	PermEditor = "editor"
+	PermViewer = "viewer"
 )
 
 func IsControl(t string) bool {
 	switch t {
-	case CreateRoom, RoomCreated, JoinRoom, RoomJoined, ResumeSession, SessionResumed,
-		LeaveRoom, PeerJoined, PeerLeft, HostStatus, OpAck, Ping, Pong, Error:
+	case CreateRoom, RoomCreated, JoinRoom, RoomJoined, JoinPending, JoinRequest, JoinDecision,
+		SetPeerPermission, PeerPermissionChanged, KickPeer, RoomSettingsUpdate, RoomSettings,
+		ResumeSession, SessionResumed, LeaveRoom, PeerJoined, PeerLeft, HostStatus, OpAck, Ping, Pong, Error:
 		return true
 	}
 	return false
@@ -93,37 +108,85 @@ func Control(t, roomID string, payload any) Envelope {
 	return Envelope{V: Version, Type: t, RoomID: roomID, Timestamp: time.Now().UnixMilli(), Payload: string(data)}
 }
 
-type CreateRoomPayload struct {
+type PeerProfile struct {
 	DisplayName  string `json:"displayName"`
 	Color        string `json:"color"`
 	UnityVersion string `json:"unityVersion"`
 	ProjectName  string `json:"projectName"`
 }
 
+type CreateRoomPayload struct {
+	PeerProfile
+	RequireApproval   bool   `json:"requireApproval,omitempty"`
+	DefaultPermission string `json:"defaultPermission,omitempty"`
+}
+
 type PeerInfo struct {
 	PeerID string `json:"peerId"`
-	CreateRoomPayload
-	Role   string `json:"role"`
-	Online bool   `json:"online"`
+	PeerProfile
+	Role       string `json:"role"`
+	Permission string `json:"permission"`
+	Online     bool   `json:"online"`
 }
 
 type RoomCreatedPayload struct {
-	RoomID      string     `json:"roomId"`
-	PeerID      string     `json:"peerId"`
-	ResumeToken string     `json:"resumeToken"`
-	Role        string     `json:"role"`
-	CurrentSeq  int64      `json:"currentSeq"`
-	Peers       []PeerInfo `json:"peers"`
+	RoomID            string     `json:"roomId"`
+	PeerID            string     `json:"peerId"`
+	ResumeToken       string     `json:"resumeToken"`
+	Role              string     `json:"role"`
+	Permission        string     `json:"permission"`
+	RequireApproval   bool       `json:"requireApproval"`
+	DefaultPermission string     `json:"defaultPermission"`
+	CurrentSeq        int64      `json:"currentSeq"`
+	Peers             []PeerInfo `json:"peers"`
 }
 
 type JoinRoomPayload struct {
 	RoomID string `json:"roomId"`
-	CreateRoomPayload
+	PeerProfile
 }
 
 type RoomJoinedPayload struct {
 	RoomCreatedPayload
 	HostPeerID string `json:"hostPeerId"`
+}
+
+type JoinPendingPayload struct {
+	RoomID    string `json:"roomId"`
+	RequestID string `json:"requestId"`
+	Message   string `json:"message"`
+}
+
+type JoinRequestPayload struct {
+	RequestID string `json:"requestId"`
+	PeerProfile
+}
+
+type JoinDecisionPayload struct {
+	RequestID  string `json:"requestId"`
+	Approved   bool   `json:"approved"`
+	Permission string `json:"permission"`
+	Reason     string `json:"reason"`
+}
+
+type SetPeerPermissionPayload struct {
+	TargetPeerID string `json:"targetPeerId"`
+	Permission   string `json:"permission"`
+}
+
+type PeerPermissionChangedPayload struct {
+	PeerID     string `json:"peerId"`
+	Permission string `json:"permission"`
+}
+
+type KickPeerPayload struct {
+	TargetPeerID string `json:"targetPeerId"`
+	Reason       string `json:"reason"`
+}
+
+type RoomSettingsPayload struct {
+	RequireApproval   bool   `json:"requireApproval"`
+	DefaultPermission string `json:"defaultPermission"`
 }
 
 type ResumeSessionPayload struct {
@@ -134,14 +197,17 @@ type ResumeSessionPayload struct {
 }
 
 type SessionResumedPayload struct {
-	RoomID        string     `json:"roomId"`
-	PeerID        string     `json:"peerId"`
-	Role          string     `json:"role"`
-	HostPeerID    string     `json:"hostPeerId"`
-	CurrentSeq    int64      `json:"currentSeq"`
-	NeedSnapshot  bool       `json:"needSnapshot"`
-	ReplayedCount int        `json:"replayedCount"`
-	Peers         []PeerInfo `json:"peers"`
+	RoomID            string     `json:"roomId"`
+	PeerID            string     `json:"peerId"`
+	Role              string     `json:"role"`
+	Permission        string     `json:"permission"`
+	RequireApproval   bool       `json:"requireApproval"`
+	DefaultPermission string     `json:"defaultPermission"`
+	HostPeerID        string     `json:"hostPeerId"`
+	CurrentSeq        int64      `json:"currentSeq"`
+	NeedSnapshot      bool       `json:"needSnapshot"`
+	ReplayedCount     int        `json:"replayedCount"`
+	Peers             []PeerInfo `json:"peers"`
 }
 
 type LeaveRoomPayload struct{}
@@ -182,11 +248,13 @@ type PresenceUpdatePayload struct {
 }
 
 type SoftLockPayload struct {
-	PeerID      string `json:"peerId"`
-	DisplayName string `json:"displayName"`
-	Color       string `json:"color"`
-	TargetKey   string `json:"targetKey"`
-	Locked      bool   `json:"locked"`
+	PeerID       string `json:"peerId"`
+	DisplayName  string `json:"displayName"`
+	Color        string `json:"color"`
+	TargetKey    string `json:"targetKey"`
+	TargetLabel  string `json:"targetLabel,omitempty"`
+	Locked       bool   `json:"locked"`
+	ExplicitLock bool   `json:"explicitLock,omitempty"`
 }
 
 type SnapshotRequestPayload struct {
