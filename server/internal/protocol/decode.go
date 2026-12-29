@@ -44,6 +44,8 @@ func DecodeClient(data []byte) (Envelope, any, bool) {
 		dto = new(ScenePingPayload)
 	case ChatMessage:
 		dto = new(ChatMessagePayload)
+	case Av3Sync:
+		dto = new(Av3SyncPayload)
 	case SnapshotRequest:
 		dto = new(SnapshotRequestPayload)
 	case SnapshotChunk:

@@ -186,7 +186,7 @@ func (r *relay) health(rooms, peers int) {
 		err = json.NewDecoder(res.Body).Decode(&body)
 		res.Body.Close()
 		if err != nil || res.StatusCode != 200 || res.Header.Get("Content-Type") != "application/json" ||
-			body.Status != "ok" || body.Version != "0.3.2" {
+			body.Status != "ok" || body.Version != "0.3.4" {
 			r.t.Fatalf("invalid health: %+v, %v", body, err)
 		}
 		if body.Rooms == rooms && body.Peers == peers {

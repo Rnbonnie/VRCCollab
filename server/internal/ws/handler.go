@@ -73,7 +73,7 @@ func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
 		Version string `json:"version"`
 		Rooms   int    `json:"rooms"`
 		Peers   int    `json:"peers"`
-	}{"ok", "0.3.2", rooms, peers})
+	}{"ok", "0.3.4", rooms, peers})
 }
 
 func (h *Handler) connect(w http.ResponseWriter, req *http.Request) {

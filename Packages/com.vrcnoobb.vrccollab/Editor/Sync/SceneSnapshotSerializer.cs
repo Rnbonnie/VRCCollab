@@ -248,35 +248,48 @@ namespace VRCCollab.Editor.Sync
                 _registry.IndexActiveScene(clearExisting: false);
 
                 // Pass 1: Create / bind all GameObjects & Components (without applying cross-object refs yet)
-                var snapshotNetIds = removeExtraObjects ? new HashSet<string>(StringComparer.Ordinal) : null;
+                var snapshotNetIds = new HashSet<string>(StringComparer.Ordinal);
                 if (snapshot.objects != null)
                 {
                     for (int i = 0; i < snapshot.objects.Count; i++)
                     {
                         var obj = snapshot.objects[i];
-                        if (snapshotNetIds != null && obj != null && !string.IsNullOrEmpty(obj.netId))
+                        if (obj != null && !string.IsNullOrEmpty(obj.netId))
                             snapshotNetIds.Add(obj.netId);
                         _hierarchySync.ApplyRemoteGoCreate(obj, applyComponentProps: false);
                     }
 
-                    // If restoring a checkpoint, remove scene objects that did not exist in the checkpoint
-                    if (removeExtraObjects)
+                    // Remove unmatched extra objects:
+                    // - When removeExtraObjects=true (checkpoint restore): prune all unmatched scene objects.
+                    // - When removeExtraObjects=false (host snapshot): still prune unmatched DESCENDANTS
+                    //   inside snapshot-matched roots (e.g. Prefab child GameObjects deleted on Host),
+                    //   while preserving any unrelated local root objects.
+                    var scene = SceneManager.GetActiveScene();
+                    if (scene.IsValid() && scene.isLoaded)
                     {
-                        var scene = SceneManager.GetActiveScene();
-                        if (scene.IsValid() && scene.isLoaded)
+                        var toDestroy = new List<GameObject>();
+                        var roots = scene.GetRootGameObjects();
+                        for (int i = 0; i < roots.Length; i++)
                         {
-                            var toDestroy = new List<GameObject>();
-                            var roots = scene.GetRootGameObjects();
-                            for (int i = 0; i < roots.Length; i++)
-                                CollectUnmatchedObjects(roots[i], snapshotNetIds, toDestroy);
+                            var root = roots[i];
+                            if (root == null || NetIdRegistry.ShouldIgnore(root)) continue;
 
-                            // Destroy bottom-up (children first) to avoid destroying parents before checking
-                            for (int i = toDestroy.Count - 1; i >= 0; i--)
+                            if (removeExtraObjects)
                             {
-                                var extra = toDestroy[i];
-                                if (extra != null)
-                                    UnityEngine.Object.DestroyImmediate(extra);
+                                CollectUnmatchedObjects(root, snapshotNetIds, toDestroy);
                             }
+                            else if (_registry.TryGetNetId(root, out string rootNetId) && snapshotNetIds.Contains(rootNetId))
+                            {
+                                var rt = root.transform;
+                                for (int c = 0; c < rt.childCount; c++)
+                                    CollectUnmatchedObjects(rt.GetChild(c).gameObject, snapshotNetIds, toDestroy);
+                            }
+                        }
+
+                        // Destroy bottom-up (children first)
+                        for (int i = toDestroy.Count - 1; i >= 0; i--)
+                        {
+                            DestroyExtraObjectSafe(toDestroy[i]);
                         }
                     }
 
@@ -329,6 +342,29 @@ namespace VRCCollab.Editor.Sync
 
             if (!_registry.TryGetNetId(go, out string netId) || !keepNetIds.Contains(netId))
                 toDestroy.Add(go);
+        }
+
+        private void DestroyExtraObjectSafe(GameObject extra)
+        {
+            if (extra == null) return;
+            try
+            {
+                // Unity forbids DestroyImmediate on a non-root child of a Prefab instance.
+                // Unpack only the nearest nested prefab root that contains this removed child.
+                if (PrefabUtility.IsPartOfPrefabInstance(extra) && !PrefabUtility.IsAnyPrefabInstanceRoot(extra))
+                {
+                    var nearestRoot = PrefabUtility.GetNearestPrefabInstanceRoot(extra);
+                    if (nearestRoot != null)
+                    {
+                        PrefabUtility.UnpackPrefabInstance(nearestRoot, PrefabUnpackMode.OutermostRoot, InteractionMode.AutomatedAction);
+                    }
+                }
+                UnityEngine.Object.DestroyImmediate(extra);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[Snapshot] Could not remove extra prefab child '{extra.name}': {ex.Message}");
+            }
         }
     }
 }

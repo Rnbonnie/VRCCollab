@@ -171,3 +171,72 @@ func TestScenePingAndChatBroadcast(t *testing.T) {
 	}
 }
 
+func TestAv3SyncRelay(t *testing.T) {
+	m := New(DefaultConfig())
+	defer m.Close()
+
+	host := m.Open()
+	defer host.Disconnect()
+	host.Handle([]byte(`{"v":1,"type":"create_room","payload":"{\"displayName\":\"Host\",\"defaultPermission\":\"viewer\"}"}`))
+	var created p.RoomCreatedPayload
+	if err := json.Unmarshal([]byte((<-host.Outgoing())[0].Payload), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	viewer := m.Open()
+	defer viewer.Disconnect()
+	joinBytes, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.JoinRoom,
+		RoomID:  created.RoomID,
+		Payload: `{"roomId":"` + created.RoomID + `","displayName":"Viewer"}`,
+	})
+	viewer.Handle(joinBytes)
+	var joined p.RoomJoinedPayload
+	if err := json.Unmarshal([]byte((<-viewer.Outgoing())[0].Payload), &joined); err != nil {
+		t.Fatal(err)
+	}
+	<-host.Outgoing() // peer_joined
+
+	// Viewer CAN send play_status & request_state
+	reqBytes, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.Av3Sync,
+		RoomID:  created.RoomID,
+		Payload: `{"peerId":"` + joined.PeerID + `","action":"request_state","inPlayMode":true}`,
+	})
+	viewer.Handle(reqBytes)
+	gotReq := (<-host.Outgoing())[0]
+	if gotReq.Type != p.Av3Sync || gotReq.SenderID != joined.PeerID {
+		t.Fatalf("unexpected av3 request relay: %+v", gotReq)
+	}
+
+	// Host CAN reply with state unicast to viewer
+	stateBytes, _ := json.Marshal(p.Envelope{
+		V:        1,
+		Type:     p.Av3Sync,
+		RoomID:   created.RoomID,
+		TargetID: joined.PeerID,
+		Payload:  `{"peerId":"` + created.PeerID + `","action":"state","avatarKey":"Avatar","fullSync":true,"bools":[{"name":"Hat","value":true}]}`,
+	})
+	host.Handle(stateBytes)
+	gotState := (<-viewer.Outgoing())[0]
+	if gotState.Type != p.Av3Sync || gotState.SenderID != created.PeerID {
+		t.Fatalf("unexpected av3 state relay: %+v", gotState)
+	}
+
+	// Viewer CANNOT drive state or reset
+	badState, _ := json.Marshal(p.Envelope{
+		V:       1,
+		Type:    p.Av3Sync,
+		RoomID:  created.RoomID,
+		Payload: `{"peerId":"` + joined.PeerID + `","action":"state","bools":[{"name":"Hat","value":false}]}`,
+	})
+	viewer.Handle(badState)
+	gotErr := (<-viewer.Outgoing())[0]
+	if gotErr.Type != p.Error {
+		t.Fatalf("expected read_only error for viewer av3 state, got %+v", gotErr)
+	}
+}
+
+

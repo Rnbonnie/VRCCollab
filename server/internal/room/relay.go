@@ -33,6 +33,8 @@ func (s *Session) relay(e p.Envelope, dto any) {
 		claimedID = v.PeerID
 	case *p.ChatMessagePayload:
 		claimedID = v.PeerID
+	case *p.Av3SyncPayload:
+		claimedID = v.PeerID
 	case *p.VpmManifestPayload:
 		claimedID = v.PeerID
 	case *p.AssetNeedPayload:
@@ -70,6 +72,16 @@ func (s *Session) relay(e p.Envelope, dto any) {
 		if sp, ok := dto.(*p.ScenePingPayload); ok {
 			if utf8.RuneCountInString(sp.Label) > maxPingLabelRunes {
 				s.fail(r.id, "bad_message", "Ping label is too long")
+				return
+			}
+		}
+		if av, ok := dto.(*p.Av3SyncPayload); ok {
+			if (av.Action == "state" || av.Action == "reset") && !who.canEdit() {
+				s.fail(r.id, "read_only", "Read-only viewer cannot drive AV3 Emulator parameters")
+				return
+			}
+			if e.TargetID != "" {
+				s.unicast(e)
 				return
 			}
 		}

@@ -59,6 +59,7 @@ namespace VRCCollab.Editor.Core
         private readonly SceneCheckpointManager _checkpoints;
         private readonly LocalRelayServerManager _localRelay;
         private readonly TunnelManager _tunnel;
+        private readonly Av3EmulatorSyncHandler _av3Sync;
 
         private readonly Dictionary<string, PeerInfo> _peers = new Dictionary<string, PeerInfo>();
         private readonly List<JoinRequestPayload> _pendingJoinRequests = new List<JoinRequestPayload>();
@@ -104,6 +105,7 @@ namespace VRCCollab.Editor.Core
         public SceneCheckpointManager Checkpoints => _checkpoints;
         public LocalRelayServerManager LocalRelay => _localRelay;
         public TunnelManager Tunnel => _tunnel;
+        public Av3EmulatorSyncHandler Av3Sync => _av3Sync;
 
         public event Action OnStateChanged;
 
@@ -114,6 +116,7 @@ namespace VRCCollab.Editor.Core
 
         private CollabSession()
         {
+            _isPausedForPlayOrBuild = EditorApplication.isPlayingOrWillChangePlaymode;
             _ws = new CollabWebSocketClient();
             _registry = new NetIdRegistry();
             _refResolver = new ObjectRefResolver(_registry);
@@ -136,7 +139,7 @@ namespace VRCCollab.Editor.Core
                 AddLog,
                 onAssetsImported: () =>
                 {
-                    if (IsConnected && !IsHost)
+                    if (IsConnected && !IsHost && !EditorApplication.isPlayingOrWillChangePlaymode)
                         RequestSnapshotFromHost();
                 },
                 onProgressChanged: NotifyChanged);
@@ -144,6 +147,7 @@ namespace VRCCollab.Editor.Core
             _checkpoints = new SceneCheckpointManager(_snapshotSerializer, AddLog, NotifyChanged);
             _localRelay = new LocalRelayServerManager(AddLog, NotifyChanged);
             _tunnel = new TunnelManager(AddLog, NotifyChanged);
+            _av3Sync = new Av3EmulatorSyncHandler(SendAv3Sync, () => PeerId, () => CanEdit, AddLog, NotifyChanged);
 
             _ws.OnConnected += HandleWsConnected;
             _ws.OnDisconnected += HandleWsDisconnected;
@@ -278,6 +282,7 @@ namespace VRCCollab.Editor.Core
             _vpmChecker.Clear();
             _assetSync.Reset();
             _vrcAssetSync.Clear();
+            _av3Sync.Clear();
             _hasAutoCheckpointThisSession = false;
 
             CollabSettings.ClearSession();
@@ -637,7 +642,9 @@ namespace VRCCollab.Editor.Core
                 CollabSettings.SessionActive = true;
                 CollabSettings.SessionLastSeq = LastSeq;
                 CollabSettings.SessionPermission = MyPermission;
-                _registry.SaveToSessionState();
+                // Only persist Edit-Mode NetIds; never overwrite them with empty Play Mode clone tables
+                if (!EditorApplication.isPlaying)
+                    _registry.SaveToSessionState();
             }
             // Close socket cleanly without sending leave_room so relay triggers the 60s Domain Reload grace period!
             // NOTE: Do NOT call _localRelay.StopServer() or _tunnel.StopTunnel() here — both stay alive across Domain Reloads!
@@ -664,13 +671,25 @@ namespace VRCCollab.Editor.Core
 
         private void OnPlayModeStateChanged(PlayModeStateChange state)
         {
+            if (state == PlayModeStateChange.ExitingEditMode && IsConnected)
+            {
+                _registry.SaveToSessionState();
+            }
+
             _isPausedForPlayOrBuild =
                 state == PlayModeStateChange.ExitingEditMode ||
                 state == PlayModeStateChange.EnteredPlayMode ||
                 state == PlayModeStateChange.ExitingPlayMode;
 
+            if (IsConnected)
+            {
+                _av3Sync.OnPlayModeStateChanged(state);
+            }
+
             if (state == PlayModeStateChange.EnteredEditMode && IsConnected)
             {
+                _registry.Clear();
+                _registry.RestoreFromSessionState();
                 _registry.IndexActiveScene(clearExisting: false);
                 _hierarchySync.PrimeSceneCache();
                 _propertySync.PrimeSelectionCache();
@@ -680,7 +699,7 @@ namespace VRCCollab.Editor.Core
 
         private void OnSelectionChanged()
         {
-            if (IsConnected && !_isPausedForPlayOrBuild)
+            if (IsConnected && !_isPausedForPlayOrBuild && !EditorApplication.isPlayingOrWillChangePlaymode)
             {
                 _propertySync.PrimeSelectionCache();
                 _softLocks.OnSelectionChanged(PeerId, CanEdit);
@@ -689,7 +708,7 @@ namespace VRCCollab.Editor.Core
 
         private void OnObjectChangesPublished(ref ObjectChangeEventStream stream)
         {
-            if (!IsConnected || !CanEdit || _isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
+            if (!IsConnected || !CanEdit || _isPausedForPlayOrBuild || EditorApplication.isPlayingOrWillChangePlaymode || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
                 return;
             _hierarchySync.OnObjectChangesPublished(ref stream);
             _vrcAssetSync.OnObjectChangesPublished(ref stream);
@@ -697,7 +716,7 @@ namespace VRCCollab.Editor.Core
 
         private UndoPropertyModification[] OnUndoPostprocess(UndoPropertyModification[] modifications)
         {
-            if (IsConnected && CanEdit && !_isPausedForPlayOrBuild && !BuildPipeline.isBuildingPlayer && !_snapshotSerializer.IsReceivingSnapshot)
+            if (IsConnected && CanEdit && !_isPausedForPlayOrBuild && !EditorApplication.isPlayingOrWillChangePlaymode && !BuildPipeline.isBuildingPlayer && !_snapshotSerializer.IsReceivingSnapshot)
             {
                 _transformSync.OnUndoPostprocess(modifications);
                 _propertySync.OnUndoPostprocess(modifications);
@@ -740,7 +759,13 @@ namespace VRCCollab.Editor.Core
                 }));
             }
 
-            if (_isPausedForPlayOrBuild || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
+            // Live AV3 Emulator / Gesture Manager sync runs specifically during active Play Mode (never during ExitingPlayMode)
+            if (EditorApplication.isPlaying && EditorApplication.isPlayingOrWillChangePlaymode && !BuildPipeline.isBuildingPlayer)
+            {
+                _av3Sync.Tick(now);
+            }
+
+            if (_isPausedForPlayOrBuild || EditorApplication.isPlayingOrWillChangePlaymode || BuildPipeline.isBuildingPlayer || _snapshotSerializer.IsReceivingSnapshot)
                 return;
 
             _transformSync.Tick(now);
@@ -928,9 +953,10 @@ namespace VRCCollab.Editor.Core
                             AddLog($"Warning: {pj.peer.displayName} uses Unity {pj.peer.unityVersion} (local: {Application.unityVersion}).");
                         }
 
-                        // Send our VPM manifest & re-broadcast active soft locks to the newcomer
+                        // Send our VPM manifest, AV3 Play Mode status, & re-broadcast active soft locks to the newcomer
                         SendLocalVpmManifest(pj.peer.peerId);
                         _softLocks.RebroadcastLocalLocks(PeerId, CanEdit);
+                        _av3Sync.OnPeerJoined(pj.peer.peerId);
 
                         // Host creates a safety checkpoint before first guest joins
                         if (IsHost && CollabSettings.AutoCheckpointOnSync && !_hasAutoCheckpointThisSession && pj.peer.peerId != PeerId)
@@ -960,6 +986,7 @@ namespace VRCCollab.Editor.Core
                         _presenceTracker.RemovePeer(pl.peerId);
                         _softLocks.RemovePeerLocks(pl.peerId);
                         _vpmChecker.RemovePeer(pl.peerId);
+                        _av3Sync.RemovePeer(pl.peerId);
                         AddLog($"{name} left ({pl.reason}).");
                         NotifyChanged();
                     }
@@ -1064,6 +1091,13 @@ namespace VRCCollab.Editor.Core
                     break;
                 }
 
+                case MessageTypes.Av3Sync:
+                {
+                    var av3 = JsonUtility.FromJson<Av3SyncPayload>(env.payload);
+                    _av3Sync.ApplyRemoteAv3Sync(av3, env.senderId);
+                    break;
+                }
+
                 case MessageTypes.VpmManifest:
                 {
                     var vm = JsonUtility.FromJson<VpmManifestPayload>(env.payload);
@@ -1162,7 +1196,9 @@ namespace VRCCollab.Editor.Core
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
             _vpmChecker.CollectLocalManifest(PeerId);
-            _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            if (!EditorApplication.isPlayingOrWillChangePlaymode)
+                _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            _av3Sync.OnConnectedOrResumed();
             AddLog($"Hosted room {RoomId} as {CollabSettings.DisplayName}.");
             NotifyChanged();
         }
@@ -1186,11 +1222,15 @@ namespace VRCCollab.Editor.Core
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
             SendLocalVpmManifest("");
-            _softLocks.OnSelectionChanged(PeerId, CanEdit);
-            AddLog($"Joined room {RoomId} as {MyPermission.ToUpperInvariant()} (Host: {HostPeerId}, seq={LastSeq}). Requesting snapshot...");
+            if (!EditorApplication.isPlayingOrWillChangePlaymode)
+                _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            _av3Sync.OnConnectedOrResumed();
+            AddLog($"Joined room {RoomId} as {MyPermission.ToUpperInvariant()} (Host: {HostPeerId}, seq={LastSeq})." +
+                (!EditorApplication.isPlayingOrWillChangePlaymode ? " Requesting snapshot..." : " (Play Mode active)"));
 
-            // Request initial full snapshot from Host
-            RequestSnapshotFromHost();
+            // Request initial full snapshot from Host (never overwrite runtime clones while in Play Mode)
+            if (!EditorApplication.isPlayingOrWillChangePlaymode)
+                RequestSnapshotFromHost();
             NotifyChanged();
         }
 
@@ -1212,14 +1252,16 @@ namespace VRCCollab.Editor.Core
 
             SyncPeerList(p.peers);
             SendLocalVpmManifest("");
-            _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            if (!EditorApplication.isPlayingOrWillChangePlaymode)
+                _softLocks.OnSelectionChanged(PeerId, CanEdit);
+            _av3Sync.OnConnectedOrResumed();
             AddLog($"Session resumed ({Role}/{MyPermission}) in {RoomId}. Replaying {p.replayedCount} missed ops.");
 
             bool resyncAfterVpm = CollabSettings.PendingResyncAfterVpmInstall;
             if (resyncAfterVpm)
                 CollabSettings.PendingResyncAfterVpmInstall = false;
 
-            if ((p.needSnapshot || resyncAfterVpm) && !IsHost)
+            if ((p.needSnapshot || resyncAfterVpm) && !IsHost && !EditorApplication.isPlayingOrWillChangePlaymode)
             {
                 AddLog(resyncAfterVpm
                     ? "[VPM] New packages & shaders compiled — requesting fresh scene snapshot..."
@@ -1444,6 +1486,13 @@ namespace VRCCollab.Editor.Core
         {
             if (!IsConnected || payload == null) return;
             SendEnvelope(Envelope.Create(MessageTypes.ChatMessage, RoomId, PeerId, payload));
+        }
+
+        private void SendAv3Sync(Av3SyncPayload payload, string targetPeerId)
+        {
+            if (!IsConnected || payload == null) return;
+            if (!CanEdit && (payload.action == "state" || payload.action == "reset")) return;
+            SendEnvelope(Envelope.Create(MessageTypes.Av3Sync, RoomId, PeerId, payload, targetPeerId ?? ""));
         }
 
         private void SendEnvelope(Envelope env)

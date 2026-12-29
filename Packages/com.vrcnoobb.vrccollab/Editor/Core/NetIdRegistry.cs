@@ -23,6 +23,7 @@ namespace VRCCollab.Editor.Core
         {
             public string netId;
             public string globalId;
+            public string fallbackKey;
         }
 
         [Serializable]
@@ -49,9 +50,13 @@ namespace VRCCollab.Editor.Core
             var flags = go.hideFlags;
             if ((flags & HideFlags.DontSaveInEditor) != 0 || (flags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave)
                 return true;
-            // Ignore common VRChat / NDMF temporary preview roots
+            if ((flags & HideFlags.HideInHierarchy) != 0 && go.transform.parent == null)
+                return true;
+            // Ignore common VRChat / NDMF temporary preview roots & internal activators
             string name = go.name;
-            if (name.StartsWith("NDMF_", StringComparison.Ordinal) || name.StartsWith("__VRCCollab_", StringComparison.Ordinal))
+            if (name.StartsWith("NDMF_", StringComparison.Ordinal) ||
+                name.StartsWith("nadena.dev.ndmf__", StringComparison.Ordinal) ||
+                name.StartsWith("__VRCCollab_", StringComparison.Ordinal))
                 return true;
             return false;
         }
@@ -237,28 +242,33 @@ namespace VRCCollab.Editor.Core
         }
 
         /// <summary>
-        /// Saves all live mappings to SessionState via GlobalObjectId so they survive Domain Reloads.
+        /// Saves all live mappings to SessionState via GlobalObjectId + hierarchy fallback keys
+        /// so both saved and unsaved scene objects survive Domain Reloads and Play Mode round-trips.
         /// </summary>
         public void SaveToSessionState()
         {
             var table = new NetIdPersistTable();
+            var fallbackByInst = BuildActiveSceneFallbackMap();
             foreach (var kv in _netToInst)
             {
                 var obj = EditorUtility.InstanceIDToObject(kv.Value);
                 if (obj == null) continue;
                 var gid = GlobalObjectId.GetGlobalObjectIdSlow(obj);
-                if (gid.identifierType == 0) continue;
+                string gidStr = gid.identifierType != 0 ? gid.ToString() : "";
+                fallbackByInst.TryGetValue(kv.Value, out string fbKey);
+                if (string.IsNullOrEmpty(gidStr) && string.IsNullOrEmpty(fbKey)) continue;
                 table.entries.Add(new NetIdPersistEntry
                 {
                     netId = kv.Key,
-                    globalId = gid.ToString()
+                    globalId = gidStr,
+                    fallbackKey = fbKey ?? ""
                 });
             }
             CollabSettings.SessionNetIdMapJson = JsonUtility.ToJson(table);
         }
 
         /// <summary>
-        /// Restores mappings from SessionState after Domain Reload.
+        /// Restores mappings from SessionState after Domain Reload or exiting Play Mode.
         /// </summary>
         public int RestoreFromSessionState()
         {
@@ -276,33 +286,127 @@ namespace VRCCollab.Editor.Core
             }
             if (table == null || table.entries == null || table.entries.Count == 0) return 0;
 
-            var validNetIds = new List<string>(table.entries.Count);
+            var gidEntryIndices = new List<int>(table.entries.Count);
             var gids = new List<GlobalObjectId>(table.entries.Count);
             for (int i = 0; i < table.entries.Count; i++)
             {
                 var e = table.entries[i];
-                if (GlobalObjectId.TryParse(e.globalId, out var gid))
+                if (!string.IsNullOrEmpty(e.globalId) && GlobalObjectId.TryParse(e.globalId, out var gid))
                 {
-                    validNetIds.Add(e.netId);
+                    gidEntryIndices.Add(i);
                     gids.Add(gid);
                 }
             }
 
-            if (gids.Count == 0) return 0;
-
-            var resolved = new UnityEngine.Object[gids.Count];
-            GlobalObjectId.GlobalObjectIdentifiersToObjectsSlow(gids.ToArray(), resolved);
-
+            var resolvedFlags = new bool[table.entries.Count];
             int restored = 0;
-            for (int i = 0; i < resolved.Length; i++)
+
+            if (gids.Count > 0)
             {
-                if (resolved[i] != null)
+                var resolved = new UnityEngine.Object[gids.Count];
+                GlobalObjectId.GlobalObjectIdentifiersToObjectsSlow(gids.ToArray(), resolved);
+
+                for (int i = 0; i < resolved.Length; i++)
                 {
-                    BindInternal(validNetIds[i], resolved[i].GetInstanceID());
-                    restored++;
+                    if (resolved[i] != null)
+                    {
+                        int entryIdx = gidEntryIndices[i];
+                        BindInternal(table.entries[entryIdx].netId, resolved[i].GetInstanceID());
+                        resolvedFlags[entryIdx] = true;
+                        restored++;
+                    }
                 }
             }
+
+            // Fallback resolution for unsaved scene objects / Play Mode round-trips
+            bool anyUnresolved = false;
+            for (int i = 0; i < table.entries.Count; i++)
+            {
+                if (!resolvedFlags[i] && !string.IsNullOrEmpty(table.entries[i].fallbackKey))
+                {
+                    anyUnresolved = true;
+                    break;
+                }
+            }
+
+            if (anyUnresolved)
+            {
+                var instByFallback = BuildActiveSceneReverseFallbackMap();
+                for (int i = 0; i < table.entries.Count; i++)
+                {
+                    if (resolvedFlags[i]) continue;
+                    var e = table.entries[i];
+                    if (string.IsNullOrEmpty(e.fallbackKey)) continue;
+                    if (instByFallback.TryGetValue(e.fallbackKey, out int instId))
+                    {
+                        BindInternal(e.netId, instId);
+                        restored++;
+                    }
+                }
+            }
+
             return restored;
+        }
+
+        private static Dictionary<int, string> BuildActiveSceneFallbackMap()
+        {
+            var map = new Dictionary<int, string>(1024);
+            var scene = SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) return map;
+
+            var roots = scene.GetRootGameObjects();
+            for (int i = 0; i < roots.Length; i++)
+            {
+                if (ShouldIgnore(roots[i])) continue;
+                CollectFallbackRecursive(roots[i], $"{i}:{roots[i].name}", map, null);
+            }
+            return map;
+        }
+
+        private static Dictionary<string, int> BuildActiveSceneReverseFallbackMap()
+        {
+            var map = new Dictionary<string, int>(1024, StringComparer.Ordinal);
+            var scene = SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) return map;
+
+            var roots = scene.GetRootGameObjects();
+            for (int i = 0; i < roots.Length; i++)
+            {
+                if (ShouldIgnore(roots[i])) continue;
+                CollectFallbackRecursive(roots[i], $"{i}:{roots[i].name}", null, map);
+            }
+            return map;
+        }
+
+        private static void CollectFallbackRecursive(
+            GameObject go,
+            string path,
+            Dictionary<int, string> instToKey,
+            Dictionary<string, int> keyToInst)
+        {
+            string goKey = "go|" + path;
+            int goInst = go.GetInstanceID();
+            if (instToKey != null) instToKey[goInst] = goKey;
+            if (keyToInst != null) keyToInst[goKey] = goInst;
+
+            var comps = go.GetComponents<Component>();
+            for (int i = 0; i < comps.Length; i++)
+            {
+                var c = comps[i];
+                if (c == null) continue;
+                string cKey = $"cmp|{path}#{i}:{c.GetType().FullName}";
+                int cInst = c.GetInstanceID();
+                if (instToKey != null) instToKey[cInst] = cKey;
+                if (keyToInst != null) keyToInst[cKey] = cInst;
+            }
+
+            var t = go.transform;
+            for (int i = 0; i < t.childCount; i++)
+            {
+                var child = t.GetChild(i).gameObject;
+                if (ShouldIgnore(child)) continue;
+                CollectFallbackRecursive(child, $"{path}/{i}:{child.name}", instToKey, keyToInst);
+            }
         }
 
         private static string ShortHash(string input)

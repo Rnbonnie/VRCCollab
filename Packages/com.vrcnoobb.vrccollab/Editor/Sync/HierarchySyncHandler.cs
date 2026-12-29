@@ -414,7 +414,7 @@ namespace VRCCollab.Editor.Sync
                         var parentGo = _registry.GetGameObject(payload.parentNetId);
                         if (parentGo != null)
                         {
-                            go = FindUnboundChildMatch(parentGo.transform, payload.name, payload.siblingIndex);
+                            go = FindUnboundChildMatch(parentGo.transform, payload.name, payload.siblingIndex, payload.components);
                         }
                     }
 
@@ -529,6 +529,50 @@ namespace VRCCollab.Editor.Sync
                                 _propertySync.ApplyPropertiesToObject(comp, cSnap.properties);
                                 _propertySync.RefreshBaseline(comp);
                             }
+                        }
+                    }
+
+                    // Remove extra components that exist locally (e.g. from a freshly instantiated Prefab)
+                    // but were removed on the Host (Prefab RemovedComponent overrides such as stripped PhysBones / AudioSources).
+                    var extras = new List<Component>();
+                    for (int e = existingComps.Count - 1; e >= 0; e--)
+                    {
+                        var candidate = existingComps[e];
+                        if (candidate == null || candidate is Transform || NetIdRegistry.ShouldIgnoreComponent(candidate))
+                            continue;
+                        if (!matched.Contains(candidate.GetInstanceID()))
+                            extras.Add(candidate);
+                    }
+
+                    if (extras.Count > 0)
+                    {
+                        // Up to 3 passes so dependent components (e.g. VRCSpatialAudioSource -> AudioSource)
+                        // get removed cleanly before their required dependency.
+                        for (int pass = 0; pass < 3 && extras.Count > 0; pass++)
+                        {
+                            bool removedAny = false;
+                            for (int x = extras.Count - 1; x >= 0; x--)
+                            {
+                                var extra = extras[x];
+                                if (extra == null)
+                                {
+                                    extras.RemoveAt(x);
+                                    continue;
+                                }
+                                int instId = extra.GetInstanceID();
+                                try
+                                {
+                                    UnityEngine.Object.DestroyImmediate(extra);
+                                }
+                                catch { }
+                                if (extra == null)
+                                {
+                                    _registry.UnregisterByInstanceId(instId);
+                                    extras.RemoveAt(x);
+                                    removedAny = true;
+                                }
+                            }
+                            if (!removedAny) break;
                         }
                     }
                 }
@@ -693,12 +737,17 @@ namespace VRCCollab.Editor.Sync
             }
         }
 
-        private GameObject FindUnboundChildMatch(Transform parent, string targetName, int preferredSiblingIndex)
+        private GameObject FindUnboundChildMatch(
+            Transform parent,
+            string targetName,
+            int preferredSiblingIndex,
+            List<ComponentSnapshot> expectedComponents)
         {
             if (parent == null || string.IsNullOrEmpty(targetName)) return null;
 
-            GameObject best = null;
-            int bestDistance = int.MaxValue;
+            GameObject firstMatch = null;
+            int firstIdx = -1;
+            List<(GameObject go, int idx)> candidates = null;
             int childCount = parent.childCount;
 
             for (int i = 0; i < childCount; i++)
@@ -708,12 +757,64 @@ namespace VRCCollab.Editor.Sync
                 if (childGo.name != targetName) continue;
                 if (_registry.TryGetNetId(childGo, out _)) continue;
 
-                int dist = preferredSiblingIndex >= 0 ? Mathf.Abs(i - preferredSiblingIndex) : i;
-                if (dist < bestDistance)
+                if (firstMatch == null)
                 {
+                    firstMatch = childGo;
+                    firstIdx = i;
+                }
+                else
+                {
+                    if (candidates == null)
+                    {
+                        candidates = new List<(GameObject, int)>(4) { (firstMatch, firstIdx) };
+                    }
+                    candidates.Add((childGo, i));
+                }
+            }
+
+            if (candidates == null)
+                return firstMatch;
+
+            // Multiple unbound siblings share the exact same name (e.g. an MA toggle child and a mesh child).
+            // Prefer the candidate whose existing non-Transform component types best match expectedComponents,
+            // breaking ties by smallest sibling index distance.
+            HashSet<string> expectedTypes = null;
+            if (expectedComponents != null && expectedComponents.Count > 0)
+            {
+                expectedTypes = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < expectedComponents.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(expectedComponents[i].typeName))
+                        expectedTypes.Add(expectedComponents[i].typeName);
+                }
+            }
+
+            GameObject best = null;
+            int bestScore = int.MinValue;
+            int bestDistance = int.MaxValue;
+
+            for (int c = 0; c < candidates.Count; c++)
+            {
+                var (candGo, idx) = candidates[c];
+                int score = 0;
+                var comps = candGo.GetComponents<Component>();
+                for (int k = 0; k < comps.Length; k++)
+                {
+                    var comp = comps[k];
+                    if (comp == null || comp is Transform) continue;
+                    string tn = ObjectRefResolver.GetPortableTypeName(comp.GetType());
+                    if (expectedTypes != null && expectedTypes.Contains(tn))
+                        score += 2;
+                    else
+                        score -= 1;
+                }
+
+                int dist = preferredSiblingIndex >= 0 ? Mathf.Abs(idx - preferredSiblingIndex) : idx;
+                if (score > bestScore || (score == bestScore && dist < bestDistance))
+                {
+                    bestScore = score;
                     bestDistance = dist;
-                    best = childGo;
-                    if (dist == 0) break;
+                    best = candGo;
                 }
             }
 

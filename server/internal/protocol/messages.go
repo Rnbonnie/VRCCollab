@@ -35,6 +35,7 @@ const (
 	SoftLock              = "soft_lock"
 	ScenePing             = "scene_ping"
 	ChatMessage           = "chat_message"
+	Av3Sync               = "av3_sync"
 	SnapshotRequest       = "snapshot_request"
 	SnapshotChunk         = "snapshot_chunk"
 	VpmManifest           = "vpm_manifest"
@@ -71,7 +72,7 @@ func IsControl(t string) bool {
 }
 
 func IsPresence(t string) bool {
-	return t == PresenceUpdate || t == SoftLock || t == ScenePing || t == ChatMessage
+	return t == PresenceUpdate || t == SoftLock || t == ScenePing || t == ChatMessage || t == Av3Sync
 }
 func IsSnapshot(t string) bool { return t == SnapshotRequest || t == SnapshotChunk }
 func IsRoutedSync(t string) bool {
@@ -279,6 +280,57 @@ type ChatMessagePayload struct {
 	FocusPos    [3]float64 `json:"focusPos,omitempty"`
 	FocusNetID  string     `json:"focusNetId,omitempty"`
 	FocusLabel  string     `json:"focusLabel,omitempty"`
+}
+
+type Av3FloatParamDto struct {
+	Name  string  `json:"name"`
+	Value float64 `json:"value"`
+}
+
+type Av3IntParamDto struct {
+	Name  string `json:"name"`
+	Value int    `json:"value"`
+}
+
+type Av3BoolParamDto struct {
+	Name  string `json:"name"`
+	Value bool   `json:"value"`
+}
+
+type Av3BuiltinStateDto struct {
+	HasBuiltins        bool      `json:"hasBuiltins,omitempty"`
+	VisemeIdx          int       `json:"visemeIdx,omitempty"`
+	Voice              float64   `json:"voice,omitempty"`
+	GestureLeftIdx     int       `json:"gestureLeftIdx,omitempty"`
+	GestureLeftWeight  float64   `json:"gestureLeftWeight,omitempty"`
+	GestureRightIdx    int       `json:"gestureRightIdx,omitempty"`
+	GestureRightWeight float64   `json:"gestureRightWeight,omitempty"`
+	Velocity           []float64 `json:"velocity,omitempty"`
+	AngularY           float64   `json:"angularY,omitempty"`
+	Upright            float64   `json:"upright,omitempty"`
+	Grounded           bool      `json:"grounded,omitempty"`
+	Seated             bool      `json:"seated,omitempty"`
+	Afk                bool      `json:"afk,omitempty"`
+	TrackingTypeIdx    int       `json:"trackingTypeIdx,omitempty"`
+	VrMode             bool      `json:"vrMode,omitempty"`
+	MuteSelf           bool      `json:"muteSelf,omitempty"`
+	Earmuffs           bool      `json:"earmuffs,omitempty"`
+	InStation          bool      `json:"inStation,omitempty"`
+	AvatarHeight       float64   `json:"avatarHeight,omitempty"`
+}
+
+type Av3SyncPayload struct {
+	PeerID       string             `json:"peerId"`
+	DisplayName  string             `json:"displayName,omitempty"`
+	Action       string             `json:"action"`
+	EmulatorType string             `json:"emulatorType,omitempty"`
+	AvatarKey    string             `json:"avatarKey,omitempty"`
+	InPlayMode   bool               `json:"inPlayMode,omitempty"`
+	FullSync     bool               `json:"fullSync,omitempty"`
+	Floats       []Av3FloatParamDto `json:"floats,omitempty"`
+	Ints         []Av3IntParamDto   `json:"ints,omitempty"`
+	Bools        []Av3BoolParamDto  `json:"bools,omitempty"`
+	Builtins     Av3BuiltinStateDto `json:"builtins,omitempty"`
 }
 
 type SnapshotRequestPayload struct {

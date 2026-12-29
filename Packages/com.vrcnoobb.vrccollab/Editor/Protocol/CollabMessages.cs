@@ -37,6 +37,7 @@ namespace VRCCollab.Editor.Protocol
         public const string SoftLock = "soft_lock";
         public const string ScenePing = "scene_ping";
         public const string ChatMessage = "chat_message";
+        public const string Av3Sync = "av3_sync";
 
         // Snapshot (Unicast)
         public const string SnapshotRequest = "snapshot_request";
@@ -335,6 +336,67 @@ namespace VRCCollab.Editor.Protocol
         public float[] focusPos = new float[3];
         public string focusNetId = "";
         public string focusLabel = "";
+    }
+
+    [Serializable]
+    public class Av3FloatParamDto
+    {
+        public string name = "";
+        public float value;
+    }
+
+    [Serializable]
+    public class Av3IntParamDto
+    {
+        public string name = "";
+        public int value;
+    }
+
+    [Serializable]
+    public class Av3BoolParamDto
+    {
+        public string name = "";
+        public bool value;
+    }
+
+    [Serializable]
+    public class Av3BuiltinStateDto
+    {
+        public bool hasBuiltins;
+        public int visemeIdx;
+        public float voice;
+        public int gestureLeftIdx;
+        public float gestureLeftWeight;
+        public int gestureRightIdx;
+        public float gestureRightWeight;
+        public float[] velocity = new float[3];
+        public float angularY;
+        public float upright = 1f;
+        public bool grounded = true;
+        public bool seated;
+        public bool afk;
+        public int trackingTypeIdx;
+        public bool vrMode;
+        public bool muteSelf;
+        public bool earmuffs;
+        public bool inStation;
+        public float avatarHeight;
+    }
+
+    [Serializable]
+    public class Av3SyncPayload
+    {
+        public string peerId = "";
+        public string displayName = "";
+        public string action = "state"; // play_status | request_state | state | reset
+        public string emulatorType = ""; // lyuma | gesture_manager | none
+        public string avatarKey = "";
+        public bool inPlayMode;
+        public bool fullSync;
+        public List<Av3FloatParamDto> floats = new List<Av3FloatParamDto>();
+        public List<Av3IntParamDto> ints = new List<Av3IntParamDto>();
+        public List<Av3BoolParamDto> bools = new List<Av3BoolParamDto>();
+        public Av3BuiltinStateDto builtins = new Av3BuiltinStateDto();
     }
 
     [Serializable]

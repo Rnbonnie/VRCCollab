@@ -33,6 +33,7 @@ namespace VRCCollab.Editor.UI
         private bool _showChatAndPings = true;
         private bool _showSoftLocks = true;
         private bool _showAssetSync = true;
+        private bool _showAv3Emulator = true;
         private bool _showCheckpoints;
         private bool _showSyncOptions = true;
         private bool _showActivityLog = true;
@@ -103,6 +104,8 @@ namespace VRCCollab.Editor.UI
                     DrawPendingJoinRequestsPanel(session);
                 }
                 EditorGUILayout.Space(6);
+                DrawAv3EmulatorPanel(session);
+                EditorGUILayout.Space(6);
                 DrawVpmCompatibilityPanel(session);
                 if (session.AssetSync.Conflicts.Count > 0)
                 {
@@ -156,12 +159,20 @@ namespace VRCCollab.Editor.UI
                     string roleLabel = session.IsHost
                         ? "HOST"
                         : (session.CanEdit ? "EDITOR" : "VIEWER (READ-ONLY)");
-                    badgeColor = session.IsPausedForPlayOrBuild
-                        ? new Color(1f, 0.78f, 0.2f)
-                        : (session.CanEdit ? new Color(0.32f, 0.81f, 0.4f) : new Color(0.35f, 0.72f, 1f));
-                    statusText = session.IsPausedForPlayOrBuild
-                        ? $"PAUSED (Play/Build) · {roleLabel}"
-                        : $"CONNECTED · {roleLabel}";
+                    if (EditorApplication.isPlaying && CollabSettings.SyncAv3Emulator)
+                    {
+                        badgeColor = new Color(0.28f, 0.85f, 0.92f);
+                        statusText = $"PLAY MODE (AV3 SYNC) · {roleLabel}";
+                    }
+                    else
+                    {
+                        badgeColor = session.IsPausedForPlayOrBuild
+                            ? new Color(1f, 0.78f, 0.2f)
+                            : (session.CanEdit ? new Color(0.32f, 0.81f, 0.4f) : new Color(0.35f, 0.72f, 1f));
+                        statusText = session.IsPausedForPlayOrBuild
+                            ? $"PAUSED (Play/Build) · {roleLabel}"
+                            : $"CONNECTED · {roleLabel}";
+                    }
                     break;
                 }
                 case SessionStatus.WaitingApproval:
@@ -643,6 +654,99 @@ namespace VRCCollab.Editor.UI
                 EditorGUIUtility.systemCopyBuffer = inviteUrl;
             }
             EditorGUILayout.EndHorizontal();
+        }
+
+        private void DrawAv3EmulatorPanel(CollabSession session)
+        {
+            var av3 = session.Av3Sync;
+            bool localPlaying = EditorApplication.isPlaying;
+            int remotePlayingCount = 0;
+            foreach (var kv in av3.PeerPlayStates)
+            {
+                if (kv.Value != null && kv.Value.InPlayMode)
+                    remotePlayingCount++;
+            }
+
+            string header;
+            if (localPlaying)
+                header = $"AV3 Emulator Sync (PLAYING · {av3.TrackedAvatarCount} avatar{(av3.TrackedAvatarCount == 1 ? "" : "s")})";
+            else if (remotePlayingCount > 0)
+                header = $"AV3 Emulator Sync ({remotePlayingCount} peer{(remotePlayingCount == 1 ? "" : "s")} in Play Mode)";
+            else
+                header = "AV3 Emulator (Play Mode Sync)";
+
+            _showAv3Emulator = EditorGUILayout.Foldout(_showAv3Emulator, header, true, EditorStyles.foldoutHeader);
+            if (!_showAv3Emulator) return;
+
+            var prevBoxBg = GUI.backgroundColor;
+            if (localPlaying || remotePlayingCount > 0)
+                GUI.backgroundColor = new Color(0.68f, 0.94f, 1f, 0.35f);
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+            GUI.backgroundColor = prevBoxBg;
+
+            CollabSettings.SyncAv3Emulator = EditorGUILayout.ToggleLeft("Sync Lyuma AV3 Emulator & Gesture Manager in Play Mode", CollabSettings.SyncAv3Emulator);
+            using (new EditorGUI.DisabledScope(!CollabSettings.SyncAv3Emulator))
+            {
+                CollabSettings.AutoFollowPlayMode = EditorGUILayout.ToggleLeft("Auto-follow peers entering/exiting Play Mode", CollabSettings.AutoFollowPlayMode);
+            }
+
+            if (remotePlayingCount > 0)
+            {
+                EditorGUILayout.Space(3);
+                foreach (var kv in av3.PeerPlayStates)
+                {
+                    var info = kv.Value;
+                    if (info == null || !info.InPlayMode) continue;
+                    string emuLabel = string.IsNullOrEmpty(info.EmulatorType) || info.EmulatorType == "none"
+                        ? "Play Mode"
+                        : info.EmulatorType;
+                    GUILayout.Label($"● {info.DisplayName} is testing in Play Mode ({emuLabel})", EditorStyles.miniBoldLabel);
+                }
+            }
+
+            if (localPlaying)
+            {
+                EditorGUILayout.Space(3);
+                EditorGUILayout.LabelField($"Local Emulator: {av3.DetectedEmulatorName}  ({av3.TrackedAvatarCount} active)", EditorStyles.miniLabel);
+
+                EditorGUILayout.BeginHorizontal();
+                using (new EditorGUI.DisabledScope(!CollabSettings.SyncAv3Emulator || !session.CanEdit || av3.TrackedAvatarCount == 0))
+                {
+                    if (GUILayout.Button("Sync Parameters Now", GUILayout.Height(22)))
+                    {
+                        av3.PushFullStateNow();
+                    }
+                    if (GUILayout.Button("Reset Avatar", GUILayout.Width(92), GUILayout.Height(22)))
+                    {
+                        av3.ResetAllAvatarsAndBroadcast();
+                    }
+                }
+                var prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.95f, 0.55f, 0.45f);
+                if (GUILayout.Button("Stop Play", GUILayout.Width(72), GUILayout.Height(22)))
+                {
+                    EditorApplication.isPlaying = false;
+                }
+                GUI.backgroundColor = prevBg;
+                EditorGUILayout.EndHorizontal();
+            }
+            else if (remotePlayingCount > 0)
+            {
+                EditorGUILayout.Space(3);
+                var prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.32f, 0.84f, 0.55f);
+                if (GUILayout.Button("Enter Play Mode to Test Together", GUILayout.Height(24)))
+                {
+                    EditorApplication.isPlaying = true;
+                }
+                GUI.backgroundColor = prevBg;
+            }
+            else
+            {
+                GUILayout.Label("Enter Play Mode to live-sync Expression Parameters, Gestures, Visemes, and Reset across peers.", EditorStyles.wordWrappedMiniLabel);
+            }
+
+            EditorGUILayout.EndVertical();
         }
 
         private void DrawVpmCompatibilityPanel(CollabSession session)
@@ -1450,6 +1554,7 @@ namespace VRCCollab.Editor.UI
             }
 
             CollabSettings.AutoSyncVrcAssets = EditorGUILayout.ToggleLeft("Auto-Sync VRChat Animators / Menus / Params", CollabSettings.AutoSyncVrcAssets);
+            CollabSettings.SyncAv3Emulator = EditorGUILayout.ToggleLeft("Sync AV3 Emulator / Gesture Manager in Play Mode", CollabSettings.SyncAv3Emulator);
             CollabSettings.AutoCheckpointOnSync = EditorGUILayout.ToggleLeft("Auto-Checkpoint Before Remote Sync (Library/)", CollabSettings.AutoCheckpointOnSync);
             CollabSettings.ShowSceneGizmos = EditorGUILayout.ToggleLeft("Show Peer Cameras & Selection Gizmos", CollabSettings.ShowSceneGizmos);
             CollabSettings.ShowHierarchyBadges = EditorGUILayout.ToggleLeft("Show Hierarchy Selection & Lock Pills", CollabSettings.ShowHierarchyBadges);
