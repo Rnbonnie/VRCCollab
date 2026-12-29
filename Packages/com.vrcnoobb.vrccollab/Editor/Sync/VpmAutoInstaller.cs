@@ -14,10 +14,21 @@ using VRCCollab.Editor.Protocol;
 
 namespace VRCCollab.Editor.Sync
 {
+    public sealed class VpmCatalogPackage
+    {
+        public string PackageId = "";
+        public string DisplayName = "";
+        public string Description = "";
+        public string LatestVersion = "";
+        public string InstalledVersion = "";
+        public bool IsInstalled;
+        public bool HasUpdate;
+    }
+
     /// <summary>
-    /// Automatically resolves, downloads, verifies (SHA-256), and installs missing VRChat VPM packages & shaders
-    /// directly into Packages/<pkgId>/ + Packages/vpm-manifest.json from official & Host-shared HTTPS VPM repos,
-    /// then triggers Unity PackageManager.Client.Resolve() and post-Domain-Reload scene/material resync.
+    /// Resolves, downloads, verifies (SHA-256), installs, and updates VRChat VPM packages & shaders
+    /// directly into Packages/<pkgId>/ + Packages/vpm-manifest.json from official, local VCC/ALCOM,
+    /// custom, and peer-shared HTTPS VPM repos, then triggers Unity PackageManager.Client.Resolve().
     /// </summary>
     public sealed class VpmAutoInstaller : IDisposable
     {
@@ -33,12 +44,15 @@ namespace VRCCollab.Editor.Sync
             "https://spokeek.github.io/goloco/index.json",
             "https://kurotu.github.io/vpm-repos/vpm.json",
             "https://hai-vr.github.io/vpm-listing/index.json",
-            "https://wholesomevr.github.io/SPS-Configurator/index.json"
+            "https://wholesomevr.github.io/SPS-Configurator/index.json",
+            "https://github.com/Rnbonnie/VRCCollab/releases/latest/download/index.json"
         };
 
         private sealed class RepoPackageVersion
         {
             public string PackageId;
+            public string DisplayName;
+            public string Description;
             public string Version;
             public string DownloadUrl;
             public string ZipSha256;
@@ -51,22 +65,27 @@ namespace VRCCollab.Editor.Sync
         private readonly HttpClient _http;
         private readonly Dictionary<string, Dictionary<string, List<RepoPackageVersion>>> _repoIndexCache =
             new Dictionary<string, Dictionary<string, List<RepoPackageVersion>>>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<VpmCatalogPackage> _catalogPackages = new List<VpmCatalogPackage>();
 
         private CancellationTokenSource _cts;
         private bool _disposed;
 
         public bool IsInstalling { get; private set; }
+        public bool IsLoadingCatalog { get; private set; }
         public float Progress { get; private set; }
         public string StatusText { get; private set; } = "";
         public string LastSummary { get; private set; } = "";
+        public string CatalogStatus { get; private set; } = "";
+        public int AvailableUpdatesCount { get; private set; }
         public List<string> UnresolvedPackages { get; } = new List<string>();
+        public IReadOnlyList<VpmCatalogPackage> CatalogPackages => _catalogPackages;
 
         public VpmAutoInstaller(Action<string> log, Action onStateChanged)
         {
             _log = log;
             _onStateChanged = onStateChanged;
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
-            try { _http.DefaultRequestHeaders.UserAgent.ParseAdd("VRCCollab/0.2.0"); } catch { }
+            try { _http.DefaultRequestHeaders.UserAgent.ParseAdd("VRCCollab/0.3.1"); } catch { }
         }
 
         public void PumpMainThread()
@@ -83,19 +102,159 @@ namespace VRCCollab.Editor.Sync
             try { _cts?.Cancel(); } catch { }
         }
 
-        public void InstallMissingPackages(
-            IReadOnlyList<VpmInstallTarget> targets,
-            IReadOnlyList<string> extraRepoUrls,
-            Action<int, int> onFinishedOnMainThread = null)
+        public List<VpmInstallTarget> GetAvailableUpdateTargets()
         {
-            if (IsInstalling || targets == null || targets.Count == 0) return;
+            var list = new List<VpmInstallTarget>();
+            for (int i = 0; i < _catalogPackages.Count; i++)
+            {
+                var p = _catalogPackages[i];
+                if (!p.HasUpdate || string.IsNullOrEmpty(p.PackageId)) continue;
+                if (string.Equals(p.PackageId, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase)) continue;
+                list.Add(new VpmInstallTarget
+                {
+                    PackageId = p.PackageId,
+                    DesiredVersion = p.LatestVersion,
+                    LocalVersion = p.InstalledVersion,
+                    Reason = $"Update v{p.InstalledVersion} -> v{p.LatestVersion}",
+                    AllowOverwrite = true
+                });
+            }
+            return list;
+        }
+
+        public void RefreshCatalog(IReadOnlyList<string> extraRepoUrls, bool forceReload = false)
+        {
+            if (IsLoadingCatalog) return;
+
+            if (forceReload)
+            {
+                lock (_repoIndexCache) { _repoIndexCache.Clear(); }
+            }
 
             string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
             string packagesDir = Path.Combine(projectRoot, "Packages");
-            string stagingRoot = Path.Combine(projectRoot, "Temp", "VRCCollabVpmStaging");
+            var installedLocal = SnapshotInstalledPackages(packagesDir);
+            var repoUrls = CollectAllRepoUrls(extraRepoUrls);
 
-            // Snapshot already-installed packages on main thread
-            var installedLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            IsLoadingCatalog = true;
+            CatalogStatus = $"Loading {repoUrls.Count} VPM repos...";
+            _onStateChanged?.Invoke();
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    var catalog = await FetchCatalogAsync(repoUrls, CancellationToken.None).ConfigureAwait(false);
+                    var items = new List<VpmCatalogPackage>(catalog.Count);
+                    int updates = 0;
+
+                    foreach (var kv in catalog)
+                    {
+                        string pkgId = kv.Key;
+                        if (VpmCompatibilityChecker.IsIgnoredInternalPackage(pkgId)) continue;
+                        var best = ResolveBestVersion(catalog, pkgId, "");
+                        if (best == null) continue;
+
+                        bool isInstalled = installedLocal.TryGetValue(pkgId, out string installedVer);
+                        bool hasUpdate = isInstalled
+                            && !string.IsNullOrEmpty(installedVer)
+                            && CompareSemVer(best.Version, installedVer) > 0;
+                        if (hasUpdate) updates++;
+
+                        items.Add(new VpmCatalogPackage
+                        {
+                            PackageId = pkgId,
+                            DisplayName = string.IsNullOrWhiteSpace(best.DisplayName) ? pkgId : best.DisplayName,
+                            Description = best.Description ?? "",
+                            LatestVersion = best.Version ?? "",
+                            InstalledVersion = isInstalled ? (installedVer ?? "") : "",
+                            IsInstalled = isInstalled,
+                            HasUpdate = hasUpdate
+                        });
+                    }
+
+                    // Sort: updates first, then installed, then alphabetical
+                    items.Sort((a, b) =>
+                    {
+                        if (a.HasUpdate != b.HasUpdate) return a.HasUpdate ? -1 : 1;
+                        if (a.IsInstalled != b.IsInstalled) return a.IsInstalled ? -1 : 1;
+                        return string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+                    });
+
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        _catalogPackages.Clear();
+                        _catalogPackages.AddRange(items);
+                        AvailableUpdatesCount = updates;
+                        IsLoadingCatalog = false;
+                        CatalogStatus = updates > 0
+                            ? $"{items.Count} packages loaded · {updates} update(s) available"
+                            : $"{items.Count} packages loaded · all installed packages up to date";
+                        _onStateChanged?.Invoke();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        IsLoadingCatalog = false;
+                        CatalogStatus = $"Failed to load catalog: {ex.Message}";
+                        _onStateChanged?.Invoke();
+                    });
+                }
+            });
+        }
+
+        public void UpdateSelfPlugin(IReadOnlyList<string> extraRepoUrls, Action<int, int> onFinishedOnMainThread = null)
+        {
+            if (IsInstalling) return;
+            try
+            {
+                var selfPkg = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VpmAutoInstaller).Assembly);
+                if (selfPkg != null && selfPkg.source == UnityEditor.PackageManager.PackageSource.Git)
+                {
+                    string gitUrl = "https://github.com/Rnbonnie/VRCCollab.git?path=/Packages/com.vrcnoobb.vrccollab";
+                    _log?.Invoke($"[VPM] Updating VRCCollab via Unity Package Manager Git ({gitUrl})...");
+                    LastSummary = "Updating VRCCollab via UPM Git...";
+                    _onStateChanged?.Invoke();
+                    UnityEditor.PackageManager.Client.Add(gitUrl);
+                    return;
+                }
+                if (selfPkg != null && selfPkg.source == UnityEditor.PackageManager.PackageSource.Embedded)
+                {
+                    InstallMissingPackages(
+                        new[]
+                        {
+                            new VpmInstallTarget
+                            {
+                                PackageId = "com.vrcnoobb.vrccollab",
+                                DesiredVersion = "",
+                                LocalVersion = selfPkg.version ?? "",
+                                Reason = "Update VRCCollab plugin",
+                                AllowOverwrite = true
+                            }
+                        },
+                        extraRepoUrls,
+                        onFinishedOnMainThread,
+                        allowSelfPlugin: true);
+                    return;
+                }
+
+                LastSummary = "VRCCollab is installed from local disk — pull latest git changes in your local VRCCollab clone.";
+                _log?.Invoke("[VPM] " + LastSummary);
+                _onStateChanged?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                LastSummary = $"Self-update failed: {ex.Message}";
+                _log?.Invoke("[VPM] " + LastSummary);
+                _onStateChanged?.Invoke();
+            }
+        }
+
+        private static Dictionary<string, string> SnapshotInstalledPackages(string packagesDir)
+        {
+            var installedLocal = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 if (Directory.Exists(packagesDir))
@@ -106,13 +265,25 @@ namespace VRCCollab.Editor.Sync
                         if (!File.Exists(pj)) continue;
                         var dto = JsonUtility.FromJson<VpmPackageDto>(File.ReadAllText(pj));
                         if (dto != null && !string.IsNullOrEmpty(dto.name))
-                            installedLocal.Add(dto.name);
+                            installedLocal[dto.name] = dto.version ?? "";
                     }
                 }
             }
             catch { }
 
-            // Collect deduplicated HTTPS repo URLs (built-in + local VCC/ALCOM + Host-shared)
+            try
+            {
+                var selfPkg = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(VpmAutoInstaller).Assembly);
+                if (selfPkg != null && !string.IsNullOrEmpty(selfPkg.name) && !string.IsNullOrEmpty(selfPkg.version))
+                    installedLocal[selfPkg.name] = selfPkg.version;
+            }
+            catch { }
+
+            return installedLocal;
+        }
+
+        private static List<string> CollectAllRepoUrls(IReadOnlyList<string> extraRepoUrls)
+        {
             var repoUrls = new List<string>();
             var repoSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             void AddRepo(string u)
@@ -130,6 +301,23 @@ namespace VRCCollab.Editor.Sync
             {
                 for (int i = 0; i < extraRepoUrls.Count; i++) AddRepo(extraRepoUrls[i]);
             }
+            return repoUrls;
+        }
+
+        public void InstallMissingPackages(
+            IReadOnlyList<VpmInstallTarget> targets,
+            IReadOnlyList<string> extraRepoUrls,
+            Action<int, int> onFinishedOnMainThread = null,
+            bool allowSelfPlugin = false)
+        {
+            if (IsInstalling || targets == null || targets.Count == 0) return;
+
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            string packagesDir = Path.Combine(projectRoot, "Packages");
+            string stagingRoot = Path.Combine(projectRoot, "Temp", "VRCCollabVpmStaging");
+
+            var installedLocal = SnapshotInstalledPackages(packagesDir);
+            var repoUrls = CollectAllRepoUrls(extraRepoUrls);
 
             // Snapshot requested targets
             var requested = new List<VpmInstallTarget>(targets.Count);
@@ -137,13 +325,16 @@ namespace VRCCollab.Editor.Sync
             {
                 var t = targets[i];
                 if (t == null || string.IsNullOrWhiteSpace(t.PackageId)) continue;
-                if (string.Equals(t.PackageId, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase)) continue;
-                if (t.PackageId.StartsWith("com.unity.", StringComparison.OrdinalIgnoreCase)) continue;
+                string pid = t.PackageId.Trim();
+                if (!allowSelfPlugin && string.Equals(pid, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase)) continue;
+                if (VpmCompatibilityChecker.IsIgnoredInternalPackage(pid)) continue;
                 requested.Add(new VpmInstallTarget
                 {
-                    PackageId = t.PackageId.Trim(),
+                    PackageId = pid,
                     DesiredVersion = (t.DesiredVersion ?? "").Trim(),
-                    Reason = t.Reason ?? ""
+                    LocalVersion = (t.LocalVersion ?? "").Trim(),
+                    Reason = t.Reason ?? "",
+                    AllowOverwrite = t.AllowOverwrite
                 });
             }
 
@@ -159,7 +350,7 @@ namespace VRCCollab.Editor.Sync
             var ct = _cts.Token;
             _onStateChanged?.Invoke();
 
-            _log?.Invoke($"[VPM Auto-Install] Resolving {requested.Count} missing package(s) from {repoUrls.Count} VPM repo(s)...");
+            _log?.Invoke($"[VPM] Resolving {requested.Count} package(s) from {repoUrls.Count} VPM repo(s)...");
 
             Task.Run(async () =>
             {
@@ -175,18 +366,20 @@ namespace VRCCollab.Editor.Sync
 
                     // 2. Resolve requested packages + transitive vpmDependencies (BFS)
                     var plan = new Dictionary<string, RepoPackageVersion>(StringComparer.OrdinalIgnoreCase);
-                    var queue = new Queue<(string pkgId, string desiredVer)>();
+                    var queue = new Queue<(string pkgId, string desiredVer, bool allowOverwrite)>();
                     for (int i = 0; i < requested.Count; i++)
-                        queue.Enqueue((requested[i].PackageId, requested[i].DesiredVersion));
+                        queue.Enqueue((requested[i].PackageId, requested[i].DesiredVersion, requested[i].AllowOverwrite));
 
                     var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     while (queue.Count > 0 && plan.Count < 64)
                     {
                         var item = queue.Dequeue();
                         if (string.IsNullOrWhiteSpace(item.pkgId)) continue;
-                        if (string.Equals(item.pkgId, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (item.pkgId.StartsWith("com.unity.", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (installedLocal.Contains(item.pkgId)) continue;
+                        if (!allowSelfPlugin && string.Equals(item.pkgId, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (VpmCompatibilityChecker.IsIgnoredInternalPackage(item.pkgId)) continue;
+
+                        bool hasLocal = installedLocal.TryGetValue(item.pkgId, out string localVer);
+                        if (hasLocal && !item.allowOverwrite) continue;
                         if (!visited.Add(item.pkgId)) continue;
 
                         var resolved = ResolveBestVersion(catalog, item.pkgId, item.desiredVer);
@@ -196,20 +389,35 @@ namespace VRCCollab.Editor.Sync
                             continue;
                         }
 
+                        // Skip no-op overwrite when installed version already equals resolved version
+                        if (hasLocal && string.Equals(localVer, resolved.Version, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
                         plan[resolved.PackageId] = resolved;
 
                         foreach (var dep in resolved.VpmDependencies)
                         {
-                            if (!installedLocal.Contains(dep.Key) && !visited.Contains(dep.Key))
-                                queue.Enqueue((dep.Key, dep.Value));
+                            if (visited.Contains(dep.Key)) continue;
+                            if (!installedLocal.TryGetValue(dep.Key, out string depLocalVer))
+                            {
+                                queue.Enqueue((dep.Key, dep.Value, false));
+                            }
+                            else
+                            {
+                                string minDep = CleanVersionConstraint(dep.Value);
+                                if (!string.IsNullOrEmpty(minDep) && CompareSemVer(depLocalVer, minDep) < 0)
+                                {
+                                    queue.Enqueue((dep.Key, dep.Value, true));
+                                }
+                            }
                         }
                     }
 
                     if (plan.Count == 0)
                     {
                         string msg = failedList.Count > 0
-                            ? $"Could not locate {failedList.Count} package(s) in public/Host VPM repos: {string.Join(", ", failedList)}"
-                            : "All requested VPM packages are already installed.";
+                            ? $"Could not locate {failedList.Count} package(s) in VPM repos: {string.Join(", ", failedList)}"
+                            : "All requested VPM packages are already at the target version.";
                         FinishOnMainThread(0, failedList, msg, onFinishedOnMainThread);
                         return;
                     }
@@ -225,15 +433,17 @@ namespace VRCCollab.Editor.Sync
                     {
                         ct.ThrowIfCancellationRequested();
                         var pkg = ordered[i];
+                        bool isUpdate = installedLocal.ContainsKey(pkg.PackageId);
+                        string verb = isUpdate ? "Updating" : "Installing";
                         float baseProg = 0.15f + (0.80f * i / ordered.Count);
-                        PostStatus(baseProg, $"Installing {pkg.PackageId} v{pkg.Version} ({i + 1}/{ordered.Count})...");
+                        PostStatus(baseProg, $"{verb} {pkg.PackageId} v{pkg.Version} ({i + 1}/{ordered.Count})...");
 
                         try
                         {
                             await DownloadAndExtractPackageAsync(pkg, packagesDir, stagingRoot, ct).ConfigureAwait(false);
                             installedRecords[pkg.PackageId] = pkg;
                             installedCount++;
-                            PostLog($"[VPM Auto-Install] Installed {pkg.PackageId} v{pkg.Version}");
+                            PostLog($"[VPM] {(isUpdate ? "Updated" : "Installed")} {pkg.PackageId} v{pkg.Version}");
                         }
                         catch (OperationCanceledException)
                         {
@@ -242,7 +452,7 @@ namespace VRCCollab.Editor.Sync
                         catch (Exception ex)
                         {
                             failedList.Add($"{pkg.PackageId} ({ex.Message})");
-                            PostLog($"[VPM Auto-Install] Failed {pkg.PackageId} v{pkg.Version}: {ex.Message}");
+                            PostLog($"[VPM] Failed {pkg.PackageId} v{pkg.Version}: {ex.Message}");
                         }
                     }
 
@@ -255,20 +465,20 @@ namespace VRCCollab.Editor.Sync
                     try { if (Directory.Exists(stagingRoot)) Directory.Delete(stagingRoot, true); } catch { }
 
                     string summary = installedCount > 0
-                        ? $"Installed {installedCount} VPM package(s)" + (failedList.Count > 0 ? $" ({failedList.Count} skipped/unresolved)" : "") + ". Resolving Unity packages..."
-                        : $"No packages installed ({failedList.Count} unresolved).";
+                        ? $"Installed/updated {installedCount} VPM package(s)" + (failedList.Count > 0 ? $" ({failedList.Count} skipped/unresolved)" : "") + ". Resolving Unity packages..."
+                        : $"No packages changed ({failedList.Count} unresolved).";
 
                     FinishOnMainThread(installedCount, failedList, summary, onFinishedOnMainThread);
                 }
                 catch (OperationCanceledException)
                 {
                     try { if (Directory.Exists(stagingRoot)) Directory.Delete(stagingRoot, true); } catch { }
-                    FinishOnMainThread(installedCount, failedList, "VPM installation canceled.", onFinishedOnMainThread);
+                    FinishOnMainThread(installedCount, failedList, "VPM operation canceled.", onFinishedOnMainThread);
                 }
                 catch (Exception ex)
                 {
                     try { if (Directory.Exists(stagingRoot)) Directory.Delete(stagingRoot, true); } catch { }
-                    FinishOnMainThread(installedCount, failedList, $"VPM install error: {ex.Message}", onFinishedOnMainThread);
+                    FinishOnMainThread(installedCount, failedList, $"VPM error: {ex.Message}", onFinishedOnMainThread);
                 }
             }, ct);
         }
@@ -415,10 +625,14 @@ namespace VRCCollab.Editor.Sync
                         : verKv.Key.Trim();
 
                     string sha = verDict.TryGetValue("zipSHA256", out object shaObj) ? (shaObj as string ?? "").Trim().ToLowerInvariant() : "";
+                    string disp = verDict.TryGetValue("displayName", out object dispObj) ? (dispObj as string ?? "").Trim() : "";
+                    string desc = verDict.TryGetValue("description", out object descObj) ? (descObj as string ?? "").Trim() : "";
 
                     var entry = new RepoPackageVersion
                     {
                         PackageId = pkgId,
+                        DisplayName = disp,
+                        Description = desc,
                         Version = ver,
                         DownloadUrl = dlUrl,
                         ZipSha256 = sha
@@ -535,7 +749,7 @@ namespace VRCCollab.Editor.Sync
             return true;
         }
 
-        private static int CompareSemVer(string a, string b)
+        public static int CompareSemVer(string a, string b)
         {
             bool okA = TryParseSemVer(a, out int aMaj, out int aMin, out int aPat, out bool aPre);
             bool okB = TryParseSemVer(b, out int bMaj, out int bMin, out int bPat, out bool bPre);
@@ -657,7 +871,7 @@ namespace VRCCollab.Editor.Sync
                 throw new InvalidDataException("Extracted VPM zip does not contain package.json.");
 
             // 3. Swap into Packages/<pkgId>/
-            ReplaceDirectory(extractDir, targetDir);
+            ReplaceDirectory(extractDir, targetDir, stagingRoot, safeFolderName);
 
             try { File.Delete(zipPath); } catch { }
         }
@@ -686,11 +900,25 @@ namespace VRCCollab.Editor.Sync
             return foundPrefix;
         }
 
-        private static void ReplaceDirectory(string srcDir, string dstDir)
+        private static void ReplaceDirectory(string srcDir, string dstDir, string stagingRoot, string safeFolderName)
         {
+            string backupDir = null;
             if (Directory.Exists(dstDir))
             {
-                Directory.Delete(dstDir, true);
+                backupDir = Path.Combine(stagingRoot, safeFolderName + "_bak_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                try
+                {
+                    Directory.Move(dstDir, backupDir);
+                }
+                catch
+                {
+                    // On Windows, Unity may briefly hold a handle on a file inside dstDir.
+                    // Fall back to safe in-place overwrite (clearing ReadOnly flags) so we never leave the package half-deleted.
+                    backupDir = null;
+                    CopyDirectoryRecursive(srcDir, dstDir);
+                    try { Directory.Delete(srcDir, true); } catch { }
+                    return;
+                }
             }
 
             try
@@ -699,10 +927,46 @@ namespace VRCCollab.Editor.Sync
             }
             catch
             {
-                // Fallback across volumes/locks: recursive copy then delete source
-                CopyDirectoryRecursive(srcDir, dstDir);
-                try { Directory.Delete(srcDir, true); } catch { }
+                try
+                {
+                    CopyDirectoryRecursive(srcDir, dstDir);
+                    try { Directory.Delete(srcDir, true); } catch { }
+                }
+                catch
+                {
+                    // Restore previous version if copy also fails
+                    if (!string.IsNullOrEmpty(backupDir) && Directory.Exists(backupDir))
+                    {
+                        try { if (Directory.Exists(dstDir)) Directory.Delete(dstDir, true); } catch { }
+                        try { Directory.Move(backupDir, dstDir); } catch { }
+                    }
+                    throw;
+                }
             }
+
+            if (!string.IsNullOrEmpty(backupDir) && Directory.Exists(backupDir))
+            {
+                try
+                {
+                    ClearReadOnlyAttributes(backupDir);
+                    Directory.Delete(backupDir, true);
+                }
+                catch { }
+            }
+        }
+
+        private static void ClearReadOnlyAttributes(string dir)
+        {
+            try
+            {
+                foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    var attrs = File.GetAttributes(file);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch { }
         }
 
         private static void CopyDirectoryRecursive(string srcDir, string dstDir)
@@ -710,7 +974,14 @@ namespace VRCCollab.Editor.Sync
             Directory.CreateDirectory(dstDir);
             foreach (var file in Directory.GetFiles(srcDir))
             {
-                File.Copy(file, Path.Combine(dstDir, Path.GetFileName(file)), true);
+                string dstFile = Path.Combine(dstDir, Path.GetFileName(file));
+                if (File.Exists(dstFile))
+                {
+                    var attrs = File.GetAttributes(dstFile);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(dstFile, attrs & ~FileAttributes.ReadOnly);
+                }
+                File.Copy(file, dstFile, true);
             }
             foreach (var sub in Directory.GetDirectories(srcDir))
             {

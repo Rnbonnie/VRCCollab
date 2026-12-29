@@ -119,6 +119,7 @@ Open the plugin window in Unity: **VRCCollab â†’ Collab Window** (or **Window â†
 | **Soft Locks** | Click **Lock Selected** on any GameObject, Material, or AnimatorController to warn teammates with an Inspector banner and Hierarchy `[LOCK]` pill. |
 | **Asset Conflict Protection** | If two people edit the same file at once, VRCCollab saves a backup in `Library/VRCCollabCheckpoints/conflicts/` and lets you pick **Keep Remote** or **Keep Local & Push**. |
 | **Permissions & Moderation** | Host can enable **Require Approval**, set **Default Read-Only** (Viewers can watch, ping, and chat without editing), switch roles live, or **Kick** peers. |
+| **VPM Package Manager (Install & Update)** | Sync differing package versions with teammates in 1 click (**Sync Versions** / per-package **Update**), or open **VPM Packages: Install & Update** to browse, search, install new VPM packages, add custom VPM repos, and update installed packages inside Unity. |
 | **NDMF & Play Mode Safe** | Outgoing sync pauses automatically during Play Mode and VRChat avatar builds, and resumes seamlessly after Unity Domain Reloads. |
 
 ---

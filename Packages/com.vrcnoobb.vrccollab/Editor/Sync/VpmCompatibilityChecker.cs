@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
 using UnityEngine;
+using VRCCollab.Editor.Core;
 using VRCCollab.Editor.Protocol;
 
 namespace VRCCollab.Editor.Sync
@@ -18,6 +19,12 @@ namespace VRCCollab.Editor.Sync
         public VpmIssueSeverity Severity;
         public string Title;
         public string Detail;
+        public string PackageId;
+        public string LocalVersion;
+        public string RemoteVersion;
+        public bool IsVersionDiff;
+        public bool IsRemoteNewer;
+        public bool IsSelfPlugin;
     }
 
     public sealed class PeerMissingSummary
@@ -32,13 +39,15 @@ namespace VRCCollab.Editor.Sync
     {
         public string PackageId;
         public string DesiredVersion;
+        public string LocalVersion;
         public string Reason;
+        public bool AllowOverwrite;
     }
 
     /// <summary>
     /// Reads local VPM (Packages/vpm-manifest.json) + detected VRChat shaders (lilToon, Poiyomi)
     /// and compares against remote collaborators' manifests to surface missing SDKs/shaders immediately
-    /// and provide exact install targets for VpmAutoInstaller.
+    /// and provide exact install/update targets for VpmAutoInstaller.
     /// </summary>
     public sealed class VpmCompatibilityChecker
     {
@@ -61,12 +70,14 @@ namespace VRCCollab.Editor.Sync
         private readonly List<VpmCompatibilityIssue> _issues = new List<VpmCompatibilityIssue>();
         private readonly List<PeerMissingSummary> _peerMissingSummaries = new List<PeerMissingSummary>();
         private readonly List<VpmInstallTarget> _missingInstallTargets = new List<VpmInstallTarget>();
+        private readonly List<VpmInstallTarget> _versionDiffTargets = new List<VpmInstallTarget>();
         private readonly List<string> _remoteRepoUrls = new List<string>();
 
         public VpmManifestPayload LocalManifest { get; private set; }
         public IReadOnlyList<VpmCompatibilityIssue> Issues => _issues;
         public IReadOnlyList<PeerMissingSummary> PeerMissingSummaries => _peerMissingSummaries;
         public IReadOnlyList<VpmInstallTarget> MissingInstallTargets => _missingInstallTargets;
+        public IReadOnlyList<VpmInstallTarget> VersionDiffTargets => _versionDiffTargets;
         public IReadOnlyList<string> RemoteRepoUrls => _remoteRepoUrls;
         public bool HasCheckedRemote => _remoteManifests.Count > 0;
 
@@ -77,6 +88,7 @@ namespace VRCCollab.Editor.Sync
             _issues.Clear();
             _peerMissingSummaries.Clear();
             _missingInstallTargets.Clear();
+            _versionDiffTargets.Clear();
             _remoteRepoUrls.Clear();
         }
 
@@ -238,6 +250,23 @@ namespace VRCCollab.Editor.Sync
                 }
                 catch { }
             }
+
+            // Also include custom VPM repo URLs added inside VRCCollab UI
+            try
+            {
+                string custom = CollabSettings.CustomVpmRepoUrls ?? "";
+                if (!string.IsNullOrWhiteSpace(custom))
+                {
+                    string[] lines = custom.Split(new[] { '\r', '\n', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < lines.Length && target.Count < 80; i++)
+                    {
+                        string url = lines[i].Trim();
+                        if (IsSafeHttpsUrl(url) && seen.Add(url))
+                            target.Add(url);
+                    }
+                }
+            }
+            catch { }
         }
 
         public static bool IsSafeHttpsUrl(string url)
@@ -245,6 +274,15 @@ namespace VRCCollab.Editor.Sync
             if (string.IsNullOrWhiteSpace(url)) return false;
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
             return string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(uri.Host);
+        }
+
+        public static bool IsIgnoredInternalPackage(string pkgName)
+        {
+            if (string.IsNullOrWhiteSpace(pkgName)) return true;
+            if (pkgName.StartsWith("com.unity.", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(pkgName, "com.vrcfury.temp", StringComparison.OrdinalIgnoreCase)) return true;
+            if (pkgName.EndsWith(".temp", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         public void OnRemoteManifest(VpmManifestPayload remote, string fallbackPeerId, string peerName, bool isRemoteHost)
@@ -264,6 +302,7 @@ namespace VRCCollab.Editor.Sync
             _issues.Clear();
             _peerMissingSummaries.Clear();
             _missingInstallTargets.Clear();
+            _versionDiffTargets.Clear();
             _remoteRepoUrls.Clear();
             if (LocalManifest == null || _remoteManifests.Count == 0) return;
 
@@ -275,6 +314,7 @@ namespace VRCCollab.Editor.Sync
             }
             var localShaders = new HashSet<string>(LocalManifest.detectedShaders ?? new List<string>(), StringComparer.Ordinal);
             var installTargetMap = new Dictionary<string, VpmInstallTarget>(StringComparer.OrdinalIgnoreCase);
+            var versionDiffMap = new Dictionary<string, VpmInstallTarget>(StringComparer.OrdinalIgnoreCase);
             var remoteRepoSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var kv in _remoteManifests)
@@ -310,7 +350,7 @@ namespace VRCCollab.Editor.Sync
                     });
                 }
 
-                // 1. Check packages remote has that local is missing
+                // 1. Check packages remote has that local is missing or has a different version of
                 foreach (var rp in remotePkgs)
                 {
                     if (string.Equals(rp.Key, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase))
@@ -320,15 +360,25 @@ namespace VRCCollab.Editor.Sync
                             !string.IsNullOrEmpty(localCollabVer) &&
                             localCollabVer != rp.Value)
                         {
+                            bool remoteNewer = VpmAutoInstaller.CompareSemVer(rp.Value, localCollabVer) > 0;
                             _issues.Add(new VpmCompatibilityIssue
                             {
                                 Severity = VpmIssueSeverity.Error,
                                 Title = "VRCCollab plugin version mismatch",
-                                Detail = $"Local: v{localCollabVer} vs {who}: v{rp.Value}. Update VRCCollab on both editors to prevent sync issues!"
+                                Detail = $"Local: v{localCollabVer} vs {who}: v{rp.Value}. Update VRCCollab on both editors to prevent sync issues!",
+                                PackageId = rp.Key,
+                                LocalVersion = localCollabVer,
+                                RemoteVersion = rp.Value,
+                                IsVersionDiff = true,
+                                IsRemoteNewer = remoteNewer,
+                                IsSelfPlugin = true
                             });
                         }
                         continue;
                     }
+
+                    if (IsIgnoredInternalPackage(rp.Key))
+                        continue;
 
                     if (!localPkgs.TryGetValue(rp.Key, out string localVer))
                     {
@@ -337,29 +387,54 @@ namespace VRCCollab.Editor.Sync
                         {
                             Severity = critical ? VpmIssueSeverity.Error : VpmIssueSeverity.Warning,
                             Title = $"Missing VPM package: {rp.Key}",
-                            Detail = $"{who} has v{rp.Value}. Auto-install or install via VCC/ALCOM to avoid missing scripts or pink materials."
+                            Detail = $"{who} has v{rp.Value}. Click Install to fetch from VPM repos.",
+                            PackageId = rp.Key,
+                            LocalVersion = "",
+                            RemoteVersion = rp.Value ?? "",
+                            IsVersionDiff = false,
+                            IsRemoteNewer = true
                         });
 
-                        if (!rp.Key.StartsWith("com.unity.", StringComparison.OrdinalIgnoreCase) && !installTargetMap.ContainsKey(rp.Key))
+                        if (!installTargetMap.ContainsKey(rp.Key))
                         {
                             installTargetMap[rp.Key] = new VpmInstallTarget
                             {
                                 PackageId = rp.Key,
                                 DesiredVersion = rp.Value ?? "",
-                                Reason = $"{who} has v{rp.Value}"
+                                LocalVersion = "",
+                                Reason = $"{who} has v{rp.Value}",
+                                AllowOverwrite = false
                             };
                         }
                     }
                     else if (!string.IsNullOrEmpty(rp.Value) && !string.IsNullOrEmpty(localVer) && localVer != rp.Value)
                     {
-                        if (IsCriticalVrcPackage(rp.Key))
+                        bool remoteNewer = VpmAutoInstaller.CompareSemVer(rp.Value, localVer) > 0;
+                        if (IsCriticalVrcPackage(rp.Key) || remoteNewer)
                         {
                             _issues.Add(new VpmCompatibilityIssue
                             {
                                 Severity = VpmIssueSeverity.Warning,
                                 Title = $"Version diff: {rp.Key}",
-                                Detail = $"Local: v{localVer} vs {who}: v{rp.Value}"
+                                Detail = $"Local: v{localVer} vs {who}: v{rp.Value}",
+                                PackageId = rp.Key,
+                                LocalVersion = localVer,
+                                RemoteVersion = rp.Value,
+                                IsVersionDiff = true,
+                                IsRemoteNewer = remoteNewer
                             });
+                        }
+
+                        if (!versionDiffMap.ContainsKey(rp.Key))
+                        {
+                            versionDiffMap[rp.Key] = new VpmInstallTarget
+                            {
+                                PackageId = rp.Key,
+                                DesiredVersion = rp.Value,
+                                LocalVersion = localVer,
+                                Reason = $"Local v{localVer} -> {who} v{rp.Value}",
+                                AllowOverwrite = true
+                            };
                         }
                     }
                 }
@@ -370,15 +445,19 @@ namespace VRCCollab.Editor.Sync
                     if (s == "Standard") continue;
                     if (!localShaders.Contains(s))
                     {
+                        string mappedPkg = MapShaderToVpmPackage(s);
                         _issues.Add(new VpmCompatibilityIssue
                         {
                             Severity = VpmIssueSeverity.Error,
                             Title = $"Missing shader: {s}",
-                            Detail = "Materials using this shader will appear pink until installed."
+                            Detail = "Materials using this shader will appear pink until installed.",
+                            PackageId = mappedPkg,
+                            LocalVersion = "",
+                            RemoteVersion = "",
+                            IsVersionDiff = false,
+                            IsRemoteNewer = true
                         });
 
-                        // Map well-known shaders to their official VPM packages if the host installed them in Assets/
-                        string mappedPkg = MapShaderToVpmPackage(s);
                         if (!string.IsNullOrEmpty(mappedPkg) &&
                             !localPkgs.ContainsKey(mappedPkg) &&
                             !installTargetMap.ContainsKey(mappedPkg))
@@ -387,7 +466,9 @@ namespace VRCCollab.Editor.Sync
                             {
                                 PackageId = mappedPkg,
                                 DesiredVersion = "",
-                                Reason = $"Required for missing shader '{s}'"
+                                LocalVersion = "",
+                                Reason = $"Required for missing shader '{s}'",
+                                AllowOverwrite = false
                             };
                         }
                     }
@@ -401,6 +482,8 @@ namespace VRCCollab.Editor.Sync
                 foreach (var lp in localPkgs)
                 {
                     if (string.Equals(lp.Key, "com.vrcnoobb.vrccollab", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (IsIgnoredInternalPackage(lp.Key))
                         continue;
                     if (!remotePkgs.ContainsKey(lp.Key))
                     {
@@ -433,10 +516,12 @@ namespace VRCCollab.Editor.Sync
             }
 
             foreach (var t in installTargetMap.Values)
-            {
                 _missingInstallTargets.Add(t);
-            }
             _missingInstallTargets.Sort((a, b) => string.Compare(a.PackageId, b.PackageId, StringComparison.OrdinalIgnoreCase));
+
+            foreach (var t in versionDiffMap.Values)
+                _versionDiffTargets.Add(t);
+            _versionDiffTargets.Sort((a, b) => string.Compare(a.PackageId, b.PackageId, StringComparison.OrdinalIgnoreCase));
         }
 
         private static string MapShaderToVpmPackage(string shaderName)
@@ -458,7 +543,9 @@ namespace VRCCollab.Editor.Sync
                 || pkgName.IndexOf("modular-avatar", StringComparison.OrdinalIgnoreCase) >= 0
                 || pkgName.IndexOf("vrcfury", StringComparison.OrdinalIgnoreCase) >= 0
                 || pkgName.IndexOf("ndmf", StringComparison.OrdinalIgnoreCase) >= 0
-                || pkgName.IndexOf("avatar-optimizer", StringComparison.OrdinalIgnoreCase) >= 0;
+                || pkgName.IndexOf("avatar-optimizer", StringComparison.OrdinalIgnoreCase) >= 0
+                || pkgName.IndexOf("questtools", StringComparison.OrdinalIgnoreCase) >= 0
+                || pkgName.IndexOf("gogoloco", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static void ParseVpmManifestPackages(string json, Dictionary<string, string> target)

@@ -15,14 +15,21 @@ namespace VRCCollab.Editor.UI
         private string _chatInput = "";
         private bool _chatAttachFocus;
         private string _checkpointLabelInput = "";
+        private string _vpmSearchInput = "";
+        private string _manualPkgIdInput = "";
+        private string _manualPkgVerInput = "";
+        private string _customRepoInput = "";
+        private int _vpmCatalogFilterIdx; // 0 = All, 1 = Updates, 2 = Installed
         private Vector2 _scrollPos;
         private Vector2 _vpmScrollPos;
+        private Vector2 _vpmCatalogScrollPos;
         private Vector2 _chatScrollPos;
         private Vector2 _logScrollPos;
         private Vector2 _serverLogScrollPos;
         private bool _showLocalServer = true;
         private bool _showServerLogs;
         private bool _showVpmIssues = true;
+        private bool _showVpmManager;
         private bool _showChatAndPings = true;
         private bool _showSoftLocks = true;
         private bool _showAssetSync = true;
@@ -79,6 +86,8 @@ namespace VRCCollab.Editor.UI
                 EditorGUILayout.Space(6);
                 DrawLocalServerPanel(session);
                 EditorGUILayout.Space(6);
+                DrawVpmPackageManagerPanel(session);
+                EditorGUILayout.Space(6);
                 DrawCheckpointsPanel(session);
             }
             else if (session.Status == SessionStatus.WaitingApproval)
@@ -107,6 +116,8 @@ namespace VRCCollab.Editor.UI
                 DrawSoftLocksPanel(session);
                 EditorGUILayout.Space(6);
                 DrawAssetSyncPanel(session);
+                EditorGUILayout.Space(6);
+                DrawVpmPackageManagerPanel(session);
                 EditorGUILayout.Space(6);
                 DrawCheckpointsPanel(session);
                 if (session.LocalRelay.IsRunning || session.Tunnel.IsRunning)
@@ -644,14 +655,21 @@ namespace VRCCollab.Editor.UI
             bool hasLocalIssues = checker != null && checker.Issues.Count > 0;
             bool hasPeerMissing = checker != null && checker.PeerMissingSummaries.Count > 0;
             bool hasInstallTargets = checker != null && checker.MissingInstallTargets.Count > 0;
+            bool hasVersionDiffs = checker != null && checker.VersionDiffTargets.Count > 0;
 
             if (!hasLocalIssues && !hasPeerMissing && !isInstalling)
             {
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                EditorGUILayout.BeginHorizontal();
                 var prev = GUI.contentColor;
                 GUI.contentColor = new Color(0.35f, 0.85f, 0.45f);
-                GUILayout.Label("✓ VPM packages & shaders (lilToon / Poiyomi) match peers.", EditorStyles.miniBoldLabel);
+                GUILayout.Label("✓ VPM packages & shaders (lilToon / Poiyomi) match peers.", EditorStyles.miniBoldLabel, GUILayout.ExpandWidth(true));
                 GUI.contentColor = prev;
+                if (GUILayout.Button("Rescan", EditorStyles.miniButton, GUILayout.Width(52)))
+                {
+                    session.RescanAndBroadcastVpmManifest();
+                }
+                EditorGUILayout.EndHorizontal();
                 EditorGUILayout.EndVertical();
                 EditorGUILayout.Space(6);
                 return;
@@ -662,11 +680,11 @@ namespace VRCCollab.Editor.UI
             // Live VPM Auto-Installer progress bar
             if (isInstalling)
             {
-                GUILayout.Label("Installing Missing VPM Packages & Shaders...", EditorStyles.boldLabel);
+                GUILayout.Label("Installing / Updating VPM Packages & Shaders...", EditorStyles.boldLabel);
                 var rect = EditorGUILayout.GetControlRect(false, 20f);
-                EditorGUI.ProgressBar(rect, installer.Progress, string.IsNullOrEmpty(installer.StatusText) ? "Installing..." : installer.StatusText);
+                EditorGUI.ProgressBar(rect, installer.Progress, string.IsNullOrEmpty(installer.StatusText) ? "Working..." : installer.StatusText);
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Label("Packages download from official & Host VPM repos (SHA-256 verified).", EditorStyles.wordWrappedMiniLabel);
+                GUILayout.Label("Packages download from official & peer VPM repos (SHA-256 verified).", EditorStyles.wordWrappedMiniLabel);
                 if (GUILayout.Button("Cancel", EditorStyles.miniButton, GUILayout.Width(60)))
                 {
                     session.CancelVpmInstall();
@@ -674,21 +692,39 @@ namespace VRCCollab.Editor.UI
                 EditorGUILayout.EndHorizontal();
                 EditorGUILayout.Space(4);
             }
-            else if (hasInstallTargets)
+            else if (hasInstallTargets || hasVersionDiffs)
             {
                 EditorGUILayout.BeginHorizontal();
                 var bg = GUI.backgroundColor;
-                GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
-                if (GUILayout.Button($"Install Missing Packages & Shaders ({checker.MissingInstallTargets.Count})", GUILayout.Height(24)))
+                if (hasInstallTargets)
                 {
-                    session.InstallMissingVpmPackagesNow();
+                    GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
+                    if (GUILayout.Button($"Install Missing ({checker.MissingInstallTargets.Count})", GUILayout.Height(24)))
+                    {
+                        session.InstallMissingVpmPackagesNow();
+                    }
+                }
+                if (hasVersionDiffs)
+                {
+                    GUI.backgroundColor = new Color(0.40f, 0.76f, 0.98f);
+                    if (GUILayout.Button($"Sync Versions ({checker.VersionDiffTargets.Count})", GUILayout.Height(24)))
+                    {
+                        session.SyncPeerVpmVersionsNow();
+                    }
                 }
                 GUI.backgroundColor = bg;
+                if (GUILayout.Button("Rescan", GUILayout.Width(58), GUILayout.Height(24)))
+                {
+                    session.RescanAndBroadcastVpmManifest();
+                }
                 EditorGUILayout.EndHorizontal();
 
-                CollabSettings.AutoInstallMissingVpmPackages = EditorGUILayout.ToggleLeft(
-                    "Auto-install missing VPM packages & shaders on join",
-                    CollabSettings.AutoInstallMissingVpmPackages);
+                if (hasInstallTargets)
+                {
+                    CollabSettings.AutoInstallMissingVpmPackages = EditorGUILayout.ToggleLeft(
+                        "Auto-install missing VPM packages & shaders on join",
+                        CollabSettings.AutoInstallMissingVpmPackages);
+                }
                 EditorGUILayout.Space(2);
             }
 
@@ -707,31 +743,72 @@ namespace VRCCollab.Editor.UI
                 for (int i = 0; i < checker.PeerMissingSummaries.Count; i++)
                 {
                     var s = checker.PeerMissingSummaries[i];
-                    string preview = string.IsNullOrEmpty(s.PreviewNames) ? "" : $"\nMissing: {s.PreviewNames}...";
+                    string preview = string.IsNullOrEmpty(s.PreviewNames) ? "" : $"\nMissing: {s.PreviewNames}";
                     EditorGUILayout.HelpBox(
                         $"{s.PeerLabel} is missing {s.MissingPackageCount} VPM package(s) / {s.MissingShaderCount} shader(s).{preview}",
                         MessageType.Warning);
                 }
             }
 
-            // Collapsible & scrollable local issues list so it never pushes Collaborators/Asset Sync off-screen
+            // Collapsible & scrollable local issues list with 1-click per-package Install / Update / Match buttons
             if (hasLocalIssues)
             {
                 _showVpmIssues = EditorGUILayout.Foldout(
                     _showVpmIssues,
-                    $"Missing in YOUR project ({checker.Issues.Count} package/shader notice(s))",
+                    $"Package & Shader Notices ({checker.Issues.Count})",
                     true,
                     EditorStyles.foldoutHeader);
 
                 if (_showVpmIssues)
                 {
-                    float scrollH = Mathf.Min(150f, checker.Issues.Count * 42f + 8f);
+                    float scrollH = Mathf.Min(185f, checker.Issues.Count * 46f + 8f);
                     _vpmScrollPos = EditorGUILayout.BeginScrollView(_vpmScrollPos, GUILayout.Height(scrollH));
                     for (int i = 0; i < checker.Issues.Count; i++)
                     {
                         var issue = checker.Issues[i];
                         var msgType = issue.Severity == VpmIssueSeverity.Error ? MessageType.Error : MessageType.Warning;
+
+                        EditorGUILayout.BeginHorizontal();
                         EditorGUILayout.HelpBox($"{issue.Title}\n{issue.Detail}", msgType);
+
+                        if (!isInstalling && !string.IsNullOrEmpty(issue.PackageId))
+                        {
+                            var bg = GUI.backgroundColor;
+                            if (issue.IsSelfPlugin)
+                            {
+                                GUI.backgroundColor = new Color(0.40f, 0.76f, 0.98f);
+                                if (GUILayout.Button("Update\nPlugin", GUILayout.Width(68), GUILayout.Height(36)))
+                                {
+                                    session.UpdateVrcCollabPluginNow();
+                                }
+                            }
+                            else if (!issue.IsVersionDiff)
+                            {
+                                GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
+                                if (GUILayout.Button("Install", GUILayout.Width(68), GUILayout.Height(36)))
+                                {
+                                    session.InstallOrUpdateSingleVpmPackage(issue.PackageId, issue.RemoteVersion, allowOverwrite: false);
+                                }
+                            }
+                            else if (issue.IsRemoteNewer)
+                            {
+                                GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
+                                if (GUILayout.Button($"Update\nv{issue.RemoteVersion}", GUILayout.Width(68), GUILayout.Height(36)))
+                                {
+                                    session.InstallOrUpdateSingleVpmPackage(issue.PackageId, issue.RemoteVersion, allowOverwrite: true);
+                                }
+                            }
+                            else
+                            {
+                                GUI.backgroundColor = new Color(0.65f, 0.78f, 0.95f);
+                                if (GUILayout.Button($"Match\nv{issue.RemoteVersion}", GUILayout.Width(68), GUILayout.Height(36)))
+                                {
+                                    session.InstallOrUpdateSingleVpmPackage(issue.PackageId, issue.RemoteVersion, allowOverwrite: true);
+                                }
+                            }
+                            GUI.backgroundColor = bg;
+                        }
+                        EditorGUILayout.EndHorizontal();
                     }
                     EditorGUILayout.EndScrollView();
                 }
@@ -739,6 +816,212 @@ namespace VRCCollab.Editor.UI
 
             EditorGUILayout.EndVertical();
             EditorGUILayout.Space(6);
+        }
+
+        private void DrawVpmPackageManagerPanel(CollabSession session)
+        {
+            var installer = session.VpmInstaller;
+            if (installer == null) return;
+
+            int updates = installer.AvailableUpdatesCount;
+            string header = updates > 0
+                ? $"VPM Packages: Install & Update ({updates} update(s))"
+                : "VPM Packages: Install & Update";
+
+            bool nextShow = EditorGUILayout.Foldout(_showVpmManager, header, true, EditorStyles.foldoutHeader);
+            if (nextShow != _showVpmManager)
+            {
+                _showVpmManager = nextShow;
+                if (_showVpmManager && installer.CatalogPackages.Count == 0 && !installer.IsLoadingCatalog)
+                {
+                    session.RefreshVpmCatalog(forceReload: false);
+                }
+            }
+            if (!_showVpmManager) return;
+
+            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            // Show progress bar when installing/updating offline as well
+            if (installer.IsInstalling)
+            {
+                var rect = EditorGUILayout.GetControlRect(false, 20f);
+                EditorGUI.ProgressBar(rect, installer.Progress, string.IsNullOrEmpty(installer.StatusText) ? "Working..." : installer.StatusText);
+                if (GUILayout.Button("Cancel", EditorStyles.miniButton, GUILayout.Width(64)))
+                    session.CancelVpmInstall();
+                EditorGUILayout.Space(4);
+            }
+
+            // Top action bar: Refresh Catalog / Check Updates + Update All
+            EditorGUILayout.BeginHorizontal();
+            using (new EditorGUI.DisabledScope(installer.IsLoadingCatalog || installer.IsInstalling))
+            {
+                string refreshLabel = installer.IsLoadingCatalog
+                    ? "Loading VPM Repos..."
+                    : (installer.CatalogPackages.Count > 0 ? "Check Updates" : "Load VPM Catalog");
+                if (GUILayout.Button(refreshLabel, GUILayout.Height(22)))
+                {
+                    session.RefreshVpmCatalog(forceReload: true);
+                }
+            }
+
+            if (updates > 0)
+            {
+                using (new EditorGUI.DisabledScope(installer.IsInstalling))
+                {
+                    var bg = GUI.backgroundColor;
+                    GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
+                    if (GUILayout.Button($"Update All ({updates})", GUILayout.Width(110), GUILayout.Height(22)))
+                    {
+                        session.UpdateAllInstalledVpmPackagesNow();
+                    }
+                    GUI.backgroundColor = bg;
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            if (!string.IsNullOrEmpty(installer.CatalogStatus))
+            {
+                GUILayout.Label(installer.CatalogStatus, EditorStyles.wordWrappedMiniLabel);
+            }
+
+            if (!installer.IsInstalling && !string.IsNullOrEmpty(installer.LastSummary) && !session.IsConnected)
+            {
+                EditorGUILayout.HelpBox(installer.LastSummary, installer.UnresolvedPackages.Count > 0 ? MessageType.Warning : MessageType.Info);
+            }
+
+            // Search + filter bar
+            if (installer.CatalogPackages.Count > 0)
+            {
+                EditorGUILayout.Space(2);
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Label("Search:", EditorStyles.miniLabel, GUILayout.Width(44));
+                _vpmSearchInput = EditorGUILayout.TextField(_vpmSearchInput);
+                if (!string.IsNullOrEmpty(_vpmSearchInput) && GUILayout.Button("X", EditorStyles.miniButton, GUILayout.Width(20)))
+                    _vpmSearchInput = "";
+                EditorGUILayout.EndHorizontal();
+
+                _vpmCatalogFilterIdx = GUILayout.Toolbar(
+                    _vpmCatalogFilterIdx,
+                    new[] { "All", updates > 0 ? $"Updates ({updates})" : "Updates", "Installed" },
+                    EditorStyles.miniButton);
+
+                string query = (_vpmSearchInput ?? "").Trim();
+                int shown = 0;
+
+                _vpmCatalogScrollPos = EditorGUILayout.BeginScrollView(_vpmCatalogScrollPos, GUILayout.Height(170f));
+                for (int i = 0; i < installer.CatalogPackages.Count; i++)
+                {
+                    var pkg = installer.CatalogPackages[i];
+                    if (_vpmCatalogFilterIdx == 1 && !pkg.HasUpdate) continue;
+                    if (_vpmCatalogFilterIdx == 2 && !pkg.IsInstalled) continue;
+
+                    if (!string.IsNullOrEmpty(query) &&
+                        pkg.DisplayName.IndexOf(query, System.StringComparison.OrdinalIgnoreCase) < 0 &&
+                        pkg.PackageId.IndexOf(query, System.StringComparison.OrdinalIgnoreCase) < 0 &&
+                        pkg.Description.IndexOf(query, System.StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+
+                    shown++;
+                    if (shown > 60)
+                    {
+                        GUILayout.Label("Refine search to see more packages...", EditorStyles.centeredGreyMiniLabel);
+                        break;
+                    }
+
+                    EditorGUILayout.BeginHorizontal(EditorStyles.helpBox);
+                    EditorGUILayout.BeginVertical();
+                    GUILayout.Label(pkg.DisplayName, EditorStyles.miniBoldLabel);
+                    string verLine = pkg.IsInstalled
+                        ? (pkg.HasUpdate ? $"{pkg.PackageId}  (v{pkg.InstalledVersion} -> v{pkg.LatestVersion})" : $"{pkg.PackageId}  (v{pkg.InstalledVersion})")
+                        : $"{pkg.PackageId}  (v{pkg.LatestVersion})";
+                    GUILayout.Label(verLine, EditorStyles.miniLabel);
+                    EditorGUILayout.EndVertical();
+
+                    using (new EditorGUI.DisabledScope(installer.IsInstalling))
+                    {
+                        var bg = GUI.backgroundColor;
+                        if (string.Equals(pkg.PackageId, "com.vrcnoobb.vrccollab", System.StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (pkg.HasUpdate)
+                            {
+                                GUI.backgroundColor = new Color(0.40f, 0.76f, 0.98f);
+                                if (GUILayout.Button("Update", EditorStyles.miniButton, GUILayout.Width(58), GUILayout.Height(26)))
+                                    session.UpdateVrcCollabPluginNow();
+                            }
+                            else
+                            {
+                                GUILayout.Label("Current", EditorStyles.centeredGreyMiniLabel, GUILayout.Width(58));
+                            }
+                        }
+                        else if (pkg.HasUpdate)
+                        {
+                            GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
+                            if (GUILayout.Button("Update", EditorStyles.miniButton, GUILayout.Width(58), GUILayout.Height(26)))
+                                session.InstallOrUpdateSingleVpmPackage(pkg.PackageId, pkg.LatestVersion, allowOverwrite: true);
+                        }
+                        else if (!pkg.IsInstalled)
+                        {
+                            GUI.backgroundColor = new Color(0.42f, 0.76f, 0.98f);
+                            if (GUILayout.Button("Install", EditorStyles.miniButton, GUILayout.Width(58), GUILayout.Height(26)))
+                                session.InstallOrUpdateSingleVpmPackage(pkg.PackageId, pkg.LatestVersion, allowOverwrite: false);
+                        }
+                        else
+                        {
+                            GUILayout.Label("Installed", EditorStyles.centeredGreyMiniLabel, GUILayout.Width(58));
+                        }
+                        GUI.backgroundColor = bg;
+                    }
+                    EditorGUILayout.EndHorizontal();
+                }
+
+                if (shown == 0)
+                {
+                    GUILayout.Label("No matching packages found.", EditorStyles.centeredGreyMiniLabel);
+                }
+                EditorGUILayout.EndScrollView();
+            }
+
+            // Manual Install by Package ID + Add Custom VPM Repository URL
+            EditorGUILayout.Space(4);
+            GUILayout.Label("Install / Update by Package ID (optional version)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.BeginHorizontal();
+            _manualPkgIdInput = EditorGUILayout.TextField(_manualPkgIdInput);
+            _manualPkgVerInput = EditorGUILayout.TextField(_manualPkgVerInput, GUILayout.Width(68));
+            using (new EditorGUI.DisabledScope(installer.IsInstalling || string.IsNullOrWhiteSpace(_manualPkgIdInput)))
+            {
+                if (GUILayout.Button("Install", EditorStyles.miniButton, GUILayout.Width(54), GUILayout.Height(19)))
+                {
+                    session.InstallOrUpdateSingleVpmPackage(_manualPkgIdInput, _manualPkgVerInput, allowOverwrite: true);
+                    _manualPkgIdInput = "";
+                    _manualPkgVerInput = "";
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            GUILayout.Label("Add Custom VPM Repo URL (HTTPS index.json / vpm.json)", EditorStyles.miniBoldLabel);
+            EditorGUILayout.BeginHorizontal();
+            _customRepoInput = EditorGUILayout.TextField(_customRepoInput);
+            using (new EditorGUI.DisabledScope(installer.IsLoadingCatalog || !VpmCompatibilityChecker.IsSafeHttpsUrl(_customRepoInput)))
+            {
+                if (GUILayout.Button("Add Repo", EditorStyles.miniButton, GUILayout.Width(68), GUILayout.Height(19)))
+                {
+                    string existing = (CollabSettings.CustomVpmRepoUrls ?? "").Trim();
+                    string trimmed = _customRepoInput.Trim();
+                    if (existing.IndexOf(trimmed, System.StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        CollabSettings.CustomVpmRepoUrls = string.IsNullOrEmpty(existing)
+                            ? trimmed
+                            : existing + "\n" + trimmed;
+                    }
+                    _customRepoInput = "";
+                    session.RefreshVpmCatalog(forceReload: true);
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.EndVertical();
         }
 
         private static void DrawPeersPanel(CollabSession session)

@@ -538,17 +538,91 @@ namespace VRCCollab.Editor.Core
             }
 
             CollabSettings.LastAutoInstallSignature = $"{RoomId}:{_vpmChecker.GetMissingInstallSignature()}";
+            InstallOrUpdateVpmPackages(_vpmChecker.MissingInstallTargets);
+        }
+
+        public void SyncPeerVpmVersionsNow()
+        {
+            if (_vpmInstaller.IsInstalling) return;
+            if (_vpmChecker.VersionDiffTargets.Count == 0)
+            {
+                AddLog("[VPM] All VPM package versions already match peers.");
+                return;
+            }
+            InstallOrUpdateVpmPackages(_vpmChecker.VersionDiffTargets);
+        }
+
+        public void InstallOrUpdateSingleVpmPackage(string packageId, string desiredVersion = "", bool allowOverwrite = true)
+        {
+            if (string.IsNullOrWhiteSpace(packageId)) return;
+            InstallOrUpdateVpmPackages(new[]
+            {
+                new VpmInstallTarget
+                {
+                    PackageId = packageId.Trim(),
+                    DesiredVersion = (desiredVersion ?? "").Trim(),
+                    Reason = "Manual install/update",
+                    AllowOverwrite = allowOverwrite
+                }
+            });
+        }
+
+        public void InstallOrUpdateVpmPackages(IReadOnlyList<VpmInstallTarget> targets)
+        {
+            if (_vpmInstaller.IsInstalling || targets == null || targets.Count == 0) return;
+
             _vpmInstaller.InstallMissingPackages(
-                _vpmChecker.MissingInstallTargets,
+                targets,
                 _vpmChecker.RemoteRepoUrls,
                 onFinishedOnMainThread: (installed, failed) =>
                 {
-                    if (installed == 0 && IsConnected)
+                    _vpmChecker.CollectLocalManifest(PeerId);
+                    if (IsConnected)
                     {
                         SendLocalVpmManifest("");
                     }
+                    if (_vpmInstaller.CatalogPackages.Count > 0)
+                    {
+                        _vpmInstaller.RefreshCatalog(_vpmChecker.RemoteRepoUrls, forceReload: false);
+                    }
                     NotifyChanged();
                 });
+        }
+
+        public void RefreshVpmCatalog(bool forceReload = false)
+        {
+            _vpmInstaller.RefreshCatalog(_vpmChecker.RemoteRepoUrls, forceReload);
+        }
+
+        public void UpdateAllInstalledVpmPackagesNow()
+        {
+            var updates = _vpmInstaller.GetAvailableUpdateTargets();
+            if (updates.Count == 0)
+            {
+                AddLog("[VPM] No installed package updates available.");
+                return;
+            }
+            InstallOrUpdateVpmPackages(updates);
+        }
+
+        public void UpdateVrcCollabPluginNow()
+        {
+            _vpmInstaller.UpdateSelfPlugin(_vpmChecker.RemoteRepoUrls, onFinishedOnMainThread: (installed, failed) =>
+            {
+                _vpmChecker.CollectLocalManifest(PeerId);
+                if (IsConnected) SendLocalVpmManifest("");
+                NotifyChanged();
+            });
+        }
+
+        public void RescanAndBroadcastVpmManifest()
+        {
+            _vpmChecker.CollectLocalManifest(PeerId);
+            if (IsConnected)
+            {
+                SendLocalVpmManifest("");
+            }
+            NotifyChanged();
         }
 
         public void CancelVpmInstall()

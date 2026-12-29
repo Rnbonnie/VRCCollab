@@ -205,6 +205,12 @@ namespace VRCCollab.Editor.Core
             set => EditorPrefs.SetString(PrefPrefix + "CloudflaredBinaryPath", value ?? "");
         }
 
+        public static string CustomVpmRepoUrls
+        {
+            get => EditorPrefs.GetString(PrefPrefix + "CustomVpmRepoUrls", "");
+            set => EditorPrefs.SetString(PrefPrefix + "CustomVpmRepoUrls", value ?? "");
+        }
+
         public static int TunnelPid
         {
             get => SessionState.GetInt(SessionPrefix + "TunnelPid", -1);
