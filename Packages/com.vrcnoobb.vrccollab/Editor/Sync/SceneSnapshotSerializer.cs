@@ -359,6 +359,7 @@ namespace VRCCollab.Editor.Sync
                         PrefabUtility.UnpackPrefabInstance(nearestRoot, PrefabUnpackMode.OutermostRoot, InteractionMode.AutomatedAction);
                     }
                 }
+                _registry.UnregisterSubtree(extra);
                 UnityEngine.Object.DestroyImmediate(extra);
             }
             catch (Exception ex)

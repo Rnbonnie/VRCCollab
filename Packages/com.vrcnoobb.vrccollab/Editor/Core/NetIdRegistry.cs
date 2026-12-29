@@ -86,7 +86,7 @@ namespace VRCCollab.Editor.Core
             {
                 var root = roots[i];
                 if (ShouldIgnore(root)) continue;
-                string key = NextDisambiguatedKey(scene.name, root.name, nameCounts);
+                string key = NextDisambiguatedKey("scene", root.name, nameCounts);
                 IndexSubtreeDeterministic(root, key);
             }
         }
@@ -238,6 +238,23 @@ namespace VRCCollab.Editor.Core
             {
                 _instToNet.Remove(instanceId);
                 _netToInst.Remove(netId);
+            }
+        }
+
+        public void UnregisterSubtree(GameObject root)
+        {
+            if (root == null) return;
+            UnregisterByInstanceId(root.GetInstanceID());
+            var comps = root.GetComponents<Component>();
+            for (int i = 0; i < comps.Length; i++)
+            {
+                if (comps[i] != null)
+                    UnregisterByInstanceId(comps[i].GetInstanceID());
+            }
+            var t = root.transform;
+            for (int i = 0; i < t.childCount; i++)
+            {
+                UnregisterSubtree(t.GetChild(i).gameObject);
             }
         }
 

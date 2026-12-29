@@ -85,7 +85,7 @@ namespace VRCCollab.Editor.Sync
             _log = log;
             _onStateChanged = onStateChanged;
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
-            try { _http.DefaultRequestHeaders.UserAgent.ParseAdd("VRCCollab/0.3.4"); } catch { }
+            try { _http.DefaultRequestHeaders.UserAgent.ParseAdd("VRCCollab/0.3.5"); } catch { }
         }
 
         public void PumpMainThread()

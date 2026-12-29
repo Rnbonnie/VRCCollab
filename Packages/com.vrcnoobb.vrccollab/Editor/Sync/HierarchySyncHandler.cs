@@ -402,6 +402,26 @@ namespace VRCCollab.Editor.Sync
             using (EchoGuard.BeginRemoteApply())
             {
                 var existing = _registry.GetGameObject(payload.netId);
+                GameObject prefabAsset = LoadPrefabAssetByGuid(payload.prefabAssetGuid);
+
+                // Upgrade path: if this object was previously created as a plain (grey) GameObject before AssetSync
+                // downloaded the .prefab file (or bound to a different prefab), replace it with a real Prefab Instance
+                // so all prefab assets, meshes, and Modular Avatar / VRCFury references work identically to Host!
+                if (existing != null && prefabAsset != null && !IsMatchingPrefabInstanceRoot(existing, payload.prefabAssetGuid))
+                {
+                    bool canDestroyForUpgrade =
+                        !PrefabUtility.IsPartOfPrefabInstance(existing) ||
+                        (PrefabUtility.IsAnyPrefabInstanceRoot(existing) &&
+                            (existing.transform.parent == null || !PrefabUtility.IsPartOfPrefabInstance(existing.transform.parent.gameObject)));
+
+                    if (canDestroyForUpgrade)
+                    {
+                        UnregisterSubtree(existing);
+                        UnityEngine.Object.DestroyImmediate(existing);
+                        existing = null;
+                    }
+                }
+
                 GameObject go = existing;
 
                 if (go == null)
@@ -417,19 +437,15 @@ namespace VRCCollab.Editor.Sync
                             go = FindUnboundChildMatch(parentGo.transform, payload.name, payload.siblingIndex, payload.components);
                         }
                     }
+                    else
+                    {
+                        go = FindUnboundRootMatch(payload.name, payload.prefabAssetGuid, prefabAsset != null, payload.siblingIndex, payload.components);
+                    }
 
                     // If this is a prefab root and the prefab exists locally, instantiate it cleanly as a Prefab Instance!
-                    if (go == null && !string.IsNullOrEmpty(payload.prefabAssetGuid))
+                    if (go == null && prefabAsset != null)
                     {
-                        string prefabPath = AssetDatabase.GUIDToAssetPath(payload.prefabAssetGuid);
-                        if (!string.IsNullOrEmpty(prefabPath))
-                        {
-                            var prefabAsset = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
-                            if (prefabAsset != null)
-                            {
-                                go = PrefabUtility.InstantiatePrefab(prefabAsset) as GameObject;
-                            }
-                        }
+                        go = PrefabUtility.InstantiatePrefab(prefabAsset) as GameObject;
                     }
 
                     if (go == null)
@@ -546,9 +562,10 @@ namespace VRCCollab.Editor.Sync
 
                     if (extras.Count > 0)
                     {
-                        // Up to 3 passes so dependent components (e.g. VRCSpatialAudioSource -> AudioSource)
-                        // get removed cleanly before their required dependency.
-                        for (int pass = 0; pass < 3 && extras.Count > 0; pass++)
+                        // Up to 4 passes, deferring components still required by another [RequireComponent] on this GO
+                        // so dependent scripts (e.g. VRCSpatialAudioSource -> AudioSource) are removed cleanly first
+                        // without triggering Unity's "Can't remove X because Y depends on it" console error.
+                        for (int pass = 0; pass < 4 && extras.Count > 0; pass++)
                         {
                             bool removedAny = false;
                             for (int x = extras.Count - 1; x >= 0; x--)
@@ -559,6 +576,9 @@ namespace VRCCollab.Editor.Sync
                                     extras.RemoveAt(x);
                                     continue;
                                 }
+                                if (IsRequiredByAnotherComponent(go, extra))
+                                    continue;
+
                                 int instId = extra.GetInstanceID();
                                 try
                                 {
@@ -819,6 +839,138 @@ namespace VRCCollab.Editor.Sync
             }
 
             return best;
+        }
+
+        private static GameObject LoadPrefabAssetByGuid(string prefabAssetGuid)
+        {
+            if (string.IsNullOrEmpty(prefabAssetGuid)) return null;
+            string prefabPath = AssetDatabase.GUIDToAssetPath(prefabAssetGuid);
+            if (string.IsNullOrEmpty(prefabPath)) return null;
+            return AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
+        }
+
+        private static bool IsMatchingPrefabInstanceRoot(GameObject go, string expectedPrefabGuid)
+        {
+            if (go == null || string.IsNullOrEmpty(expectedPrefabGuid)) return false;
+            if (!PrefabUtility.IsAnyPrefabInstanceRoot(go)) return false;
+            string prefabPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go);
+            if (string.IsNullOrEmpty(prefabPath)) return false;
+            string guid = AssetDatabase.AssetPathToGUID(prefabPath);
+            return string.Equals(guid, expectedPrefabGuid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private GameObject FindUnboundRootMatch(
+            string targetName,
+            string expectedPrefabGuid,
+            bool localPrefabExists,
+            int preferredSiblingIndex,
+            List<ComponentSnapshot> expectedComponents)
+        {
+            if (string.IsNullOrEmpty(targetName)) return null;
+            var scene = SceneManager.GetActiveScene();
+            if (!scene.IsValid() || !scene.isLoaded) return null;
+
+            var roots = scene.GetRootGameObjects();
+            var candidates = new List<(GameObject go, int idx)>(4);
+            for (int i = 0; i < roots.Length; i++)
+            {
+                var root = roots[i];
+                if (root == null || NetIdRegistry.ShouldIgnore(root)) continue;
+                if (root.name != targetName) continue;
+                if (_registry.TryGetNetId(root, out _)) continue;
+
+                // Never match a plain non-prefab root when a matching Prefab Asset is available locally,
+                // and never match a Prefab Instance root when the remote object is a non-prefab object.
+                if (localPrefabExists)
+                {
+                    if (!IsMatchingPrefabInstanceRoot(root, expectedPrefabGuid))
+                        continue;
+                }
+                else if (string.IsNullOrEmpty(expectedPrefabGuid) && PrefabUtility.IsAnyPrefabInstanceRoot(root))
+                {
+                    continue;
+                }
+
+                candidates.Add((root, i));
+            }
+
+            if (candidates.Count == 0) return null;
+            if (candidates.Count == 1) return candidates[0].go;
+
+            return PickBestCandidate(candidates, preferredSiblingIndex, expectedComponents);
+        }
+
+        private static GameObject PickBestCandidate(
+            List<(GameObject go, int idx)> candidates,
+            int preferredSiblingIndex,
+            List<ComponentSnapshot> expectedComponents)
+        {
+            HashSet<string> expectedTypes = null;
+            if (expectedComponents != null && expectedComponents.Count > 0)
+            {
+                expectedTypes = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < expectedComponents.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(expectedComponents[i].typeName))
+                        expectedTypes.Add(expectedComponents[i].typeName);
+                }
+            }
+
+            GameObject best = null;
+            int bestScore = int.MinValue;
+            int bestDistance = int.MaxValue;
+
+            for (int c = 0; c < candidates.Count; c++)
+            {
+                var (candGo, idx) = candidates[c];
+                int score = 0;
+                var comps = candGo.GetComponents<Component>();
+                for (int k = 0; k < comps.Length; k++)
+                {
+                    var comp = comps[k];
+                    if (comp == null || comp is Transform) continue;
+                    string tn = ObjectRefResolver.GetPortableTypeName(comp.GetType());
+                    if (expectedTypes != null && expectedTypes.Contains(tn))
+                        score += 2;
+                    else
+                        score -= 1;
+                }
+
+                int dist = preferredSiblingIndex >= 0 ? Mathf.Abs(idx - preferredSiblingIndex) : idx;
+                if (score > bestScore || (score == bestScore && dist < bestDistance))
+                {
+                    bestScore = score;
+                    bestDistance = dist;
+                    best = candGo;
+                }
+            }
+
+            return best;
+        }
+
+        private static bool IsRequiredByAnotherComponent(GameObject go, Component target)
+        {
+            if (go == null || target == null) return false;
+            var targetType = target.GetType();
+            var all = go.GetComponents<Component>();
+            for (int i = 0; i < all.Length; i++)
+            {
+                var other = all[i];
+                if (other == null || other == target) continue;
+                var attrs = other.GetType().GetCustomAttributes(typeof(RequireComponent), inherit: true);
+                for (int a = 0; a < attrs.Length; a++)
+                {
+                    var req = attrs[a] as RequireComponent;
+                    if (req == null) continue;
+                    if ((req.m_Type0 != null && req.m_Type0.IsAssignableFrom(targetType)) ||
+                        (req.m_Type1 != null && req.m_Type1.IsAssignableFrom(targetType)) ||
+                        (req.m_Type2 != null && req.m_Type2.IsAssignableFrom(targetType)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static void TrySetTagSafe(GameObject go, string tag)

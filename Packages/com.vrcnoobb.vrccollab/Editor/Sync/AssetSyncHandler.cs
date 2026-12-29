@@ -91,14 +91,17 @@ namespace VRCCollab.Editor.Sync
         private readonly List<AssetConflictEntry> _conflicts = new List<AssetConflictEntry>(8);
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new ConcurrentQueue<Action>();
 
+        private readonly string _stagingBaseDir;
         private IncomingManifestAssembly _incomingManifest;
         private string _activeGuestManifestId = "";
         private CancellationTokenSource _cts = new CancellationTokenSource();
+        private int _activeSingleDownloads;
         private bool _disposed;
 
         public AssetSyncScopeMode ScopeMode { get; set; } = AssetSyncScopeMode.ActiveScene;
         public GameObject ScopedAvatarRoot { get; set; }
         public AssetTransferProgress Progress { get; } = new AssetTransferProgress();
+        public bool IsBusy => Progress.IsActive || Volatile.Read(ref _activeSingleDownloads) > 0;
         public IReadOnlyList<AssetConflictEntry> Conflicts => _conflicts;
         public int LastScannedAssetCount { get; private set; }
         public int LastBlockedAssetCount { get; private set; }
@@ -116,6 +119,8 @@ namespace VRCCollab.Editor.Sync
             _log = log;
             _onAssetsImported = onAssetsImported;
             _onProgressChanged = onProgressChanged;
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            _stagingBaseDir = Path.Combine(projectRoot, "Library", "VRCCollabStaging");
         }
 
         public void Reset()
@@ -630,31 +635,35 @@ namespace VRCCollab.Editor.Sync
         {
             int doneCount = 0;
             long doneBytes = 0;
-            int successCount = 0;
             long lastUiTicks = 0;
 
-            // Phase 1: write .meta files first so Unity ALWAYS adopts exact Host GUIDs on import!
-            var metas = items.FindAll(x => x.isMeta);
-            var assets = items.FindAll(x => !x.isMeta);
+            string batchStagingDir = Path.Combine(_stagingBaseDir, "batch_" + Guid.NewGuid().ToString("N").Substring(0, 12));
+            try { Directory.CreateDirectory(batchStagingDir); } catch { }
 
-            async Task RunPhase(List<(string sha, string destPath, long size, bool isMeta)> phaseItems)
+            var stagedPaths = new string[items.Count];
+            var succeeded = new bool[items.Count];
+
+            try
             {
                 using (var sem = new SemaphoreSlim(MaxConcurrentTransfers))
                 {
-                    var tasks = new List<Task>(phaseItems.Count);
-                    for (int i = 0; i < phaseItems.Count; i++)
+                    var tasks = new List<Task>(items.Count);
+                    for (int i = 0; i < items.Count; i++)
                     {
-                        var item = phaseItems[i];
+                        int idx = i;
+                        var item = items[idx];
+                        string stagedPath = Path.Combine(batchStagingDir, (item.isMeta ? "m_" : "a_") + idx + ".blob");
+                        stagedPaths[idx] = stagedPath;
+
                         tasks.Add(Task.Run(async () =>
                         {
                             await sem.WaitAsync(ct).ConfigureAwait(false);
                             try
                             {
-                                var res = await _blobClient.DownloadFileAsync(httpBase, roomId, peerId, resumeToken, item.sha, item.destPath, ct).ConfigureAwait(false);
+                                var res = await _blobClient.DownloadFileAsync(httpBase, roomId, peerId, resumeToken, item.sha, stagedPath, ct).ConfigureAwait(false);
                                 if (res.ok)
                                 {
-                                    Interlocked.Increment(ref successCount);
-                                    _mainThreadQueue.Enqueue(() => _recentlyWrittenHashes.Add(item.sha));
+                                    succeeded[idx] = true;
                                 }
                                 else
                                 {
@@ -681,31 +690,68 @@ namespace VRCCollab.Editor.Sync
                     await Task.WhenAll(tasks).ConfigureAwait(false);
                 }
             }
-
-            try
-            {
-                if (metas.Count > 0) await RunPhase(metas).ConfigureAwait(false);
-                if (assets.Count > 0) await RunPhase(assets).ConfigureAwait(false);
-            }
             catch (OperationCanceledException)
             {
+                TryDeleteDirectoryQuiet(batchStagingDir);
                 return;
             }
 
             _mainThreadQueue.Enqueue(() =>
             {
-                UpdateProgress(true, "Importing", "Refreshing Unity AssetDatabase...", items.Count, items.Count, totalBytes, totalBytes);
+                UpdateProgress(true, "Importing", "Committing staged files & refreshing AssetDatabase...", items.Count, items.Count, totalBytes, totalBytes);
                 _shaCache.Clear();
+
+                int committedCount = 0;
                 using (EchoGuard.BeginRemoteApply())
                 {
+                    AssetDatabase.StartAssetEditing();
+                    try
+                    {
+                        // Phase 1: commit .meta files first so Unity ALWAYS adopts exact Host GUIDs on import!
+                        for (int i = 0; i < items.Count; i++)
+                        {
+                            if (!succeeded[i] || !items[i].isMeta) continue;
+                            if (CommitStagedFile(stagedPaths[i], items[i].destPath, out string err))
+                            {
+                                _recentlyWrittenHashes.Add(items[i].sha);
+                                committedCount++;
+                            }
+                            else
+                            {
+                                _log?.Invoke($"[Assets] Failed to commit {Path.GetFileName(items[i].destPath)}: {err}");
+                            }
+                        }
+
+                        // Phase 2: commit asset files while AssetDatabase auto-import is paused
+                        for (int i = 0; i < items.Count; i++)
+                        {
+                            if (!succeeded[i] || items[i].isMeta) continue;
+                            if (CommitStagedFile(stagedPaths[i], items[i].destPath, out string err))
+                            {
+                                _recentlyWrittenHashes.Add(items[i].sha);
+                                committedCount++;
+                            }
+                            else
+                            {
+                                _log?.Invoke($"[Assets] Failed to commit {Path.GetFileName(items[i].destPath)}: {err}");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        AssetDatabase.StopAssetEditing();
+                    }
+
+                    TryDeleteDirectoryQuiet(batchStagingDir);
                     AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
                 }
+
                 UpdateProgress(false, "", "", 0, 0, 0, 0);
                 _activeManifestEntries.Clear();
                 _pendingDownloadByHash.Clear();
                 _pendingMetaByHash.Clear();
 
-                _log?.Invoke($"[Assets] Imported {successCount} file(s) with exact GUIDs. Re-syncing scene snapshot...");
+                _log?.Invoke($"[Assets] Imported {committedCount} file(s) with exact GUIDs. Re-syncing scene snapshot...");
                 _onAssetsImported?.Invoke();
             });
         }
@@ -859,34 +905,139 @@ namespace VRCCollab.Editor.Sync
         {
             string httpBase = CollabBlobClient.DeriveHttpBaseUrl(wsUrl);
             var ct = _cts.Token;
+            string singleStagingDir = Path.Combine(_stagingBaseDir, "single_" + Guid.NewGuid().ToString("N").Substring(0, 12));
+            string stagedMeta = Path.Combine(singleStagingDir, "meta.blob");
+            string stagedAsset = Path.Combine(singleStagingDir, "asset.blob");
+
+            Interlocked.Increment(ref _activeSingleDownloads);
 
             Task.Run(async () =>
             {
-                if (!metaMatches)
+                bool queuedMainThread = false;
+                try
                 {
-                    var rMeta = await _blobClient.DownloadFileAsync(httpBase, roomId, peerId, resumeToken, entry.metaSha256, metaPath, ct).ConfigureAwait(false);
-                    if (!rMeta.ok) return;
+                    if (!metaMatches)
+                    {
+                        var rMeta = await _blobClient.DownloadFileAsync(httpBase, roomId, peerId, resumeToken, entry.metaSha256, stagedMeta, ct).ConfigureAwait(false);
+                        if (!rMeta.ok) return;
+                    }
+                    if (!assetMatches)
+                    {
+                        var rAsset = await _blobClient.DownloadFileAsync(httpBase, roomId, peerId, resumeToken, entry.sha256, stagedAsset, ct).ConfigureAwait(false);
+                        if (!rAsset.ok) return;
+                    }
+
+                    queuedMainThread = true;
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        try
+                        {
+                            _recentlyWrittenHashes.Add(entry.sha256);
+                            _recentlyWrittenHashes.Add(entry.metaSha256);
+                            _shaCache.Remove(fullPath);
+                            _shaCache.Remove(metaPath);
+
+                            using (EchoGuard.BeginRemoteApply())
+                            {
+                                bool committed = true;
+                                AssetDatabase.StartAssetEditing();
+                                try
+                                {
+                                    if (!metaMatches && !CommitStagedFile(stagedMeta, metaPath, out string metaErr))
+                                    {
+                                        _log?.Invoke($"[Assets] Failed to commit meta for {entry.path}: {metaErr}");
+                                        committed = false;
+                                    }
+                                    if (committed && !assetMatches && !CommitStagedFile(stagedAsset, fullPath, out string assetErr))
+                                    {
+                                        _log?.Invoke($"[Assets] Failed to commit {entry.path}: {assetErr}");
+                                        committed = false;
+                                    }
+                                }
+                                finally
+                                {
+                                    AssetDatabase.StopAssetEditing();
+                                }
+
+                                TryDeleteDirectoryQuiet(singleStagingDir);
+
+                                if (committed)
+                                {
+                                    AssetDatabase.ImportAsset(entry.path, ImportAssetOptions.ForceSynchronousImport);
+                                    _log?.Invoke($"[Assets] Updated from peer: {entry.path}");
+                                    SceneView.RepaintAll();
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref _activeSingleDownloads);
+                        }
+                    });
                 }
-                if (!assetMatches)
+                finally
                 {
-                    var rAsset = await _blobClient.DownloadFileAsync(httpBase, roomId, peerId, resumeToken, entry.sha256, fullPath, ct).ConfigureAwait(false);
-                    if (!rAsset.ok) return;
+                    if (!queuedMainThread)
+                    {
+                        TryDeleteDirectoryQuiet(singleStagingDir);
+                        Interlocked.Decrement(ref _activeSingleDownloads);
+                    }
+                }
+            }, ct);
+        }
+
+        private static bool CommitStagedFile(string stagedPath, string destPath, out string error)
+        {
+            error = "";
+            try
+            {
+                if (!File.Exists(stagedPath))
+                {
+                    error = "Staged file missing";
+                    return false;
                 }
 
-                _mainThreadQueue.Enqueue(() =>
+                string dir = Path.GetDirectoryName(destPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                if (File.Exists(destPath))
                 {
-                    _recentlyWrittenHashes.Add(entry.sha256);
-                    _recentlyWrittenHashes.Add(entry.metaSha256);
-                    _shaCache.Remove(fullPath);
-                    _shaCache.Remove(metaPath);
-                    using (EchoGuard.BeginRemoteApply())
-                    {
-                        AssetDatabase.ImportAsset(entry.path, ImportAssetOptions.ForceSynchronousImport);
-                    }
-                    _log?.Invoke($"[Assets] Updated from peer: {entry.path}");
-                    SceneView.RepaintAll();
-                });
-            }, ct);
+                    var attrs = File.GetAttributes(destPath);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(destPath, attrs & ~FileAttributes.ReadOnly);
+                }
+
+                // Copy+overwrite avoids transient delete/move gaps and works reliably across Windows drives/junctions
+                File.Copy(stagedPath, destPath, overwrite: true);
+                TryDeleteFileQuiet(stagedPath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static void TryDeleteFileQuiet(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                    File.Delete(path);
+            }
+            catch { }
+        }
+
+        private static void TryDeleteDirectoryQuiet(string dir)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    Directory.Delete(dir, recursive: true);
+            }
+            catch { }
         }
 
         private void RecordConflict(AssetEntryDto entry, string backupPath, string wsUrl, string roomId, string peerId, string resumeToken)

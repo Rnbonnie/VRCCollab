@@ -772,7 +772,8 @@ namespace VRCCollab.Editor.Core
             if (CanEdit)
             {
                 _propertySync.Tick(now);
-                _materialSync.Tick(now);
+                if (!_assetSync.IsBusy)
+                    _materialSync.Tick(now);
                 _vrcAssetSync.Tick(now);
             }
             _presenceTracker.Tick(now, PeerId);
@@ -1352,7 +1353,7 @@ namespace VRCCollab.Editor.Core
                     _checkpoints.CreateCheckpoint("Auto: Before first remote sync", isAuto: true);
                 }
 
-                _snapshotSerializer.ApplySnapshot(snapshot);
+                _snapshotSerializer.ApplySnapshot(snapshot, removeExtraObjects: true);
                 if (baseSeq > LastSeq)
                 {
                     LastSeq = baseSeq;
