@@ -333,10 +333,12 @@ namespace VRCCollab.Editor.Protocol
     [Serializable]
     public class ObjectRefDto
     {
-        public string kind = "none"; // none | scene_go | scene_comp | asset
+        public string kind = "none"; // none | scene_go | scene_transform | scene_comp | asset
         public string netId = "";
         public string assetGuid = "";
         public long localFileId;
+        public string subAssetName = "";
+        public string subAssetType = "";
 
         public bool EqualsRef(ObjectRefDto other)
         {
@@ -344,7 +346,9 @@ namespace VRCCollab.Editor.Protocol
             return kind == other.kind
                 && netId == other.netId
                 && assetGuid == other.assetGuid
-                && localFileId == other.localFileId;
+                && localFileId == other.localFileId
+                && subAssetName == other.subAssetName
+                && subAssetType == other.subAssetType;
         }
     }
 

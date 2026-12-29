@@ -224,12 +224,17 @@ namespace VRCCollab.Editor.Sync
             using (EchoGuard.BeginRemoteApply())
             {
                 // 1. Shader switch (e.g., lilToon -> Hidden/lilToonTransparent, Poiyomi locked/unlocked)
+                bool usedFallbackShader = false;
                 if (!string.IsNullOrEmpty(patch.shaderName) && (mat.shader == null || mat.shader.name != patch.shaderName))
                 {
-                    var targetShader = Shader.Find(patch.shaderName);
+                    var targetShader = FindShaderWithFallback(patch, out usedFallbackShader);
                     if (targetShader != null)
                     {
                         mat.shader = targetShader;
+                        if (usedFallbackShader)
+                        {
+                            _log?.Invoke($"[Material] Resolved locked/missing shader '{patch.shaderName}' -> '{targetShader.name}' on {mat.name}");
+                        }
                     }
                     else
                     {
@@ -252,14 +257,14 @@ namespace VRCCollab.Editor.Sync
                 mat.enableInstancing = patch.enableInstancing;
                 mat.doubleSidedGI = patch.doubleSidedGI;
 
-                // 3. Keywords
-                if (patch.fullSync)
+                // 3. Keywords (preserve saved unlocked keywords when falling back from a locked Poiyomi shader)
+                if (patch.fullSync && !usedFallbackShader)
                 {
                     mat.shaderKeywords = patch.enabledKeywords != null ? patch.enabledKeywords.ToArray() : Array.Empty<string>();
                 }
                 else
                 {
-                    if (patch.disabledKeywords != null)
+                    if (!usedFallbackShader && patch.disabledKeywords != null)
                     {
                         for (int i = 0; i < patch.disabledKeywords.Count; i++)
                             mat.DisableKeyword(patch.disabledKeywords[i]);
@@ -389,6 +394,72 @@ namespace VRCCollab.Editor.Sync
                     }
                 }
             }
+        }
+
+        private static Shader FindShaderWithFallback(MaterialPatchPayload patch, out bool usedFallback)
+        {
+            usedFallback = false;
+            if (patch == null || string.IsNullOrEmpty(patch.shaderName))
+                return null;
+
+            var exact = Shader.Find(patch.shaderName);
+            if (exact != null)
+                return exact;
+
+            // 1. Poiyomi / ThryEditor stores the unlocked base shader name in the OriginalShader override tag
+            if (patch.overrideTags != null)
+            {
+                for (int i = 0; i < patch.overrideTags.Count; i++)
+                {
+                    var kv = patch.overrideTags[i];
+                    if (string.Equals(kv.key, "OriginalShader", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(kv.value))
+                    {
+                        var orig = Shader.Find(kv.value);
+                        if (orig != null)
+                        {
+                            usedFallback = true;
+                            return orig;
+                        }
+                    }
+                }
+            }
+
+            // 2. Poiyomi locked shaders follow "Hidden/Locked/<originalShaderName>/<uniqueHash>"
+            const string lockedPrefix = "Hidden/Locked/";
+            if (patch.shaderName.StartsWith(lockedPrefix, StringComparison.Ordinal))
+            {
+                string remainder = patch.shaderName.Substring(lockedPrefix.Length);
+                int lastSlash = remainder.LastIndexOf('/');
+                if (lastSlash > 0)
+                {
+                    string candidate = remainder.Substring(0, lastSlash);
+                    var unlocked = Shader.Find(candidate);
+                    if (unlocked != null)
+                    {
+                        usedFallback = true;
+                        return unlocked;
+                    }
+                }
+                var directUnlocked = Shader.Find(remainder);
+                if (directUnlocked != null)
+                {
+                    usedFallback = true;
+                    return directUnlocked;
+                }
+            }
+
+            // 3. lilToon hidden variant fallback
+            if (patch.shaderName.StartsWith("Hidden/lilToon", StringComparison.Ordinal))
+            {
+                var lil = Shader.Find("lilToon");
+                if (lil != null)
+                {
+                    usedFallback = true;
+                    return lil;
+                }
+            }
+
+            return null;
         }
 
         private static Material ResolveMaterial(string assetGuid, string assetPath)

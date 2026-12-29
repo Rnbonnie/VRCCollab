@@ -271,15 +271,28 @@ namespace VRCCollab.Editor.Sync
                 }
 
                 // Generic SerializedObject scan for VRChat AvatarDescriptor, ExpressionsMenu, ExpressionParameters,
-                // Modular Avatar, VRCFury, AudioSource, etc.
+                // Modular Avatar, VRCFury, VRCQuestTools, AudioSource, etc.
                 var so = new SerializedObject(comp);
                 var iter = so.GetIterator();
-                int limit = 1024;
-                while (iter.NextVisible(true) && limit-- > 0)
+                bool enterChildren = true;
+                int limit = 4096;
+                while (iter.Next(enterChildren) && limit-- > 0)
                 {
+                    enterChildren = true;
+                    if (iter.propertyType == SerializedPropertyType.String)
+                    {
+                        enterChildren = false;
+                        continue;
+                    }
+                    if (iter.isArray && iter.arraySize > 1024)
+                    {
+                        enterChildren = false;
+                        continue;
+                    }
                     if (iter.propertyType == SerializedPropertyType.ObjectReference && iter.objectReferenceValue != null)
                     {
                         AddObjectAssetPath(iter.objectReferenceValue, seedPaths);
+                        enterChildren = false;
                     }
                 }
             }

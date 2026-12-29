@@ -406,8 +406,20 @@ namespace VRCCollab.Editor.Sync
 
                 if (go == null)
                 {
+                    // If this object has a parent already in the scene (e.g. freshly instantiated from a Prefab),
+                    // match an unbound existing child with the same name so we bind the prefab's real children
+                    // instead of creating duplicate GameObject trees!
+                    if (!string.IsNullOrEmpty(payload.parentNetId))
+                    {
+                        var parentGo = _registry.GetGameObject(payload.parentNetId);
+                        if (parentGo != null)
+                        {
+                            go = FindUnboundChildMatch(parentGo.transform, payload.name, payload.siblingIndex);
+                        }
+                    }
+
                     // If this is a prefab root and the prefab exists locally, instantiate it cleanly as a Prefab Instance!
-                    if (!string.IsNullOrEmpty(payload.prefabAssetGuid))
+                    if (go == null && !string.IsNullOrEmpty(payload.prefabAssetGuid))
                     {
                         string prefabPath = AssetDatabase.GUIDToAssetPath(payload.prefabAssetGuid);
                         if (!string.IsNullOrEmpty(prefabPath))
@@ -490,7 +502,7 @@ namespace VRCCollab.Editor.Sync
                                 }
                             }
 
-                            if (comp == null && typeof(Component).IsAssignableFrom(targetType) && targetType != typeof(Transform))
+                            if (comp == null && typeof(Component).IsAssignableFrom(targetType) && !typeof(Transform).IsAssignableFrom(targetType))
                             {
                                 try
                                 {
@@ -679,6 +691,33 @@ namespace VRCCollab.Editor.Sync
             {
                 UnregisterSubtree(t.GetChild(i).gameObject);
             }
+        }
+
+        private GameObject FindUnboundChildMatch(Transform parent, string targetName, int preferredSiblingIndex)
+        {
+            if (parent == null || string.IsNullOrEmpty(targetName)) return null;
+
+            GameObject best = null;
+            int bestDistance = int.MaxValue;
+            int childCount = parent.childCount;
+
+            for (int i = 0; i < childCount; i++)
+            {
+                var childGo = parent.GetChild(i).gameObject;
+                if (childGo == null || NetIdRegistry.ShouldIgnore(childGo)) continue;
+                if (childGo.name != targetName) continue;
+                if (_registry.TryGetNetId(childGo, out _)) continue;
+
+                int dist = preferredSiblingIndex >= 0 ? Mathf.Abs(i - preferredSiblingIndex) : i;
+                if (dist < bestDistance)
+                {
+                    bestDistance = dist;
+                    best = childGo;
+                    if (dist == 0) break;
+                }
+            }
+
+            return best;
         }
 
         private static void TrySetTagSafe(GameObject go, string tag)

@@ -31,11 +31,14 @@ namespace VRCCollab.Editor.Core
             {
                 if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(obj, out string guid, out long localId))
                 {
+                    bool isSubAsset = !AssetDatabase.IsMainAsset(obj);
                     return new ObjectRefDto
                     {
                         kind = "asset",
                         assetGuid = guid ?? "",
-                        localFileId = localId
+                        localFileId = localId,
+                        subAssetName = isSubAsset ? (obj.name ?? "") : "",
+                        subAssetType = isSubAsset ? obj.GetType().Name : ""
                     };
                 }
             }
@@ -48,6 +51,17 @@ namespace VRCCollab.Editor.Core
                 {
                     kind = "scene_go",
                     netId = _registry.GetOrCreateNetId(go)
+                };
+            }
+
+            if (obj is Transform tr)
+            {
+                if (NetIdRegistry.ShouldIgnore(tr.gameObject))
+                    return new ObjectRefDto { kind = "none" };
+                return new ObjectRefDto
+                {
+                    kind = "scene_transform",
+                    netId = _registry.GetOrCreateNetId(tr.gameObject)
                 };
             }
 
@@ -75,18 +89,21 @@ namespace VRCCollab.Editor.Core
                 case "scene_go":
                     return _registry.GetGameObject(dto.netId);
 
+                case "scene_transform":
+                    return _registry.GetGameObject(dto.netId)?.transform;
+
                 case "scene_comp":
                     return _registry.GetComponent(dto.netId);
 
                 case "asset":
-                    return ResolveAsset(dto.assetGuid, dto.localFileId);
+                    return ResolveAsset(dto.assetGuid, dto.localFileId, dto.subAssetName, dto.subAssetType);
 
                 default:
                     return null;
             }
         }
 
-        public static UnityEngine.Object ResolveAsset(string assetGuid, long localFileId)
+        public static UnityEngine.Object ResolveAsset(string assetGuid, long localFileId, string subAssetName = "", string subAssetType = "")
         {
             if (string.IsNullOrEmpty(assetGuid)) return null;
 
@@ -94,20 +111,44 @@ namespace VRCCollab.Editor.Core
             if (string.IsNullOrEmpty(path)) return null;
 
             var main = AssetDatabase.LoadMainAssetAtPath(path);
-            if (localFileId == 0)
+            if (localFileId == 0 && string.IsNullOrEmpty(subAssetName))
                 return main;
 
-            if (main != null && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(main, out _, out long mainLocalId) && mainLocalId == localFileId)
-                return main;
-
-            // Sub-asset lookup (e.g., Mesh/AnimationClip inside FBX, Sprite inside PNG)
-            var all = AssetDatabase.LoadAllAssetsAtPath(path);
-            for (int i = 0; i < all.Length; i++)
+            if (main != null && localFileId != 0 &&
+                AssetDatabase.TryGetGUIDAndLocalFileIdentifier(main, out _, out long mainLocalId) &&
+                mainLocalId == localFileId)
             {
-                var sub = all[i];
-                if (sub == null) continue;
-                if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(sub, out _, out long subId) && subId == localFileId)
-                    return sub;
+                return main;
+            }
+
+            // Sub-asset lookup (e.g., Mesh/Avatar/AnimationClip inside FBX, Sprite inside PNG)
+            var all = AssetDatabase.LoadAllAssetsAtPath(path);
+            if (localFileId != 0)
+            {
+                for (int i = 0; i < all.Length; i++)
+                {
+                    var sub = all[i];
+                    if (sub == null) continue;
+                    if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(sub, out _, out long subId) && subId == localFileId)
+                        return sub;
+                }
+            }
+
+            // Fallback: match sub-asset by name and type if localFileId changed across imports
+            if (!string.IsNullOrEmpty(subAssetName))
+            {
+                UnityEngine.Object nameOnlyMatch = null;
+                for (int i = 0; i < all.Length; i++)
+                {
+                    var sub = all[i];
+                    if (sub == null || sub.name != subAssetName) continue;
+                    if (string.IsNullOrEmpty(subAssetType) || sub.GetType().Name == subAssetType)
+                        return sub;
+                    if (nameOnlyMatch == null)
+                        nameOnlyMatch = sub;
+                }
+                if (nameOnlyMatch != null)
+                    return nameOnlyMatch;
             }
 
             return main;

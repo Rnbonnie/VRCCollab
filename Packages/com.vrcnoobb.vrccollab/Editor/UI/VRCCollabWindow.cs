@@ -545,7 +545,7 @@ namespace VRCCollab.Editor.UI
                 var rect = EditorGUILayout.GetControlRect(false, 20f);
                 EditorGUI.ProgressBar(rect, installer.Progress, string.IsNullOrEmpty(installer.StatusText) ? "Installing..." : installer.StatusText);
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Label("Packages download from official & Host VPM repos (SHA-256 verified).", EditorStyles.miniLabel);
+                GUILayout.Label("Packages download from official & Host VPM repos (SHA-256 verified).", EditorStyles.wordWrappedMiniLabel);
                 if (GUILayout.Button("Cancel", EditorStyles.miniButton, GUILayout.Width(60)))
                 {
                     session.CancelVpmInstall();
@@ -752,7 +752,7 @@ namespace VRCCollab.Editor.UI
             }
             else if (locks.LocalManualLocks.Count == 0)
             {
-                EditorGUILayout.LabelField("Lock AnimatorControllers, Materials, or GameObjects to warn teammates.", EditorStyles.miniLabel);
+                GUILayout.Label("Lock AnimatorControllers, Materials, or GameObjects to warn teammates.", EditorStyles.wordWrappedMiniLabel);
             }
 
             EditorGUILayout.EndVertical();
@@ -785,9 +785,9 @@ namespace VRCCollab.Editor.UI
 
                 if (assetSync.LastScannedAssetCount > 0)
                 {
-                    EditorGUILayout.LabelField(
+                    GUILayout.Label(
                         $"Last scan: {assetSync.LastScannedAssetCount} safe asset(s) ({assetSync.LastBlockedAssetCount} blocked/ignored)",
-                        EditorStyles.miniLabel);
+                        EditorStyles.wordWrappedMiniLabel);
                 }
             }
 
@@ -801,7 +801,7 @@ namespace VRCCollab.Editor.UI
                 EditorGUI.ProgressBar(rect, prog.Fraction, string.IsNullOrEmpty(prog.Label) ? prog.Direction : prog.Label);
             }
 
-            EditorGUILayout.LabelField("Security: .cs / .dll / .exe / .asmdef are strictly blocked.", EditorStyles.miniLabel);
+            GUILayout.Label("Security: .cs / .dll / .exe / .asmdef are strictly blocked.", EditorStyles.wordWrappedMiniLabel);
             EditorGUILayout.EndVertical();
         }
 

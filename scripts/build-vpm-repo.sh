@@ -9,6 +9,7 @@ GITHUB_REPO="${VPM_GITHUB_REPO:-Rnbonnie/VRCCollab}"
 LISTING_URL="${VPM_LISTING_URL:-https://github.com/${GITHUB_REPO}/releases/latest/download/index.json}"
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 python3 - "$PKG_DIR" "$OUT_DIR" "$GITHUB_REPO" "$LISTING_URL" <<'PY'
 import hashlib

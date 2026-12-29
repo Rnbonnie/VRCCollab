@@ -266,7 +266,7 @@ namespace VRCCollab.Editor.Sync
 
             var iter = so.GetIterator();
             bool enterChildren = true;
-            int safetyLimit = 4096;
+            int safetyLimit = 16384;
 
             while (iter.Next(enterChildren) && safetyLimit-- > 0)
             {
@@ -286,7 +286,7 @@ namespace VRCCollab.Editor.Sync
                 }
 
                 // Cap massive arrays (e.g. huge baked mesh/weight buffers) to avoid bloating JSON
-                if (iter.isArray && iter.propertyType != SerializedPropertyType.String && iter.arraySize > 512)
+                if (iter.isArray && iter.propertyType != SerializedPropertyType.String && iter.arraySize > 1024)
                 {
                     enterChildren = false;
                     continue;
