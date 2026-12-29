@@ -54,8 +54,8 @@ namespace VRCCollab.Editor.Network
             _log = log;
             _onStateChanged = onStateChanged;
 
-            RefreshBinaryPath();
-            TryReattachAfterDomainReload();
+            try { RefreshBinaryPath(); } catch { ResolvedBinaryPath = ""; }
+            try { TryReattachAfterDomainReload(); } catch { }
         }
 
         public void PumpMainThread()
@@ -69,7 +69,14 @@ namespace VRCCollab.Editor.Network
 
         public string RefreshBinaryPath()
         {
-            ResolvedBinaryPath = FindRelayBinaryPath();
+            try
+            {
+                ResolvedBinaryPath = FindRelayBinaryPath();
+            }
+            catch
+            {
+                ResolvedBinaryPath = "";
+            }
             return ResolvedBinaryPath;
         }
 
@@ -94,11 +101,33 @@ namespace VRCCollab.Editor.Network
             return Path.Combine(baseDir, "VRCCollab", "bin");
         }
 
+        private static bool SafeFileExists(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try { return File.Exists(path); }
+            catch { return false; }
+        }
+
+        private static string SafeCombine(string dir, string file)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || string.IsNullOrWhiteSpace(file)) return "";
+            try
+            {
+                string cleanDir = dir.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(cleanDir)) return "";
+                return Path.Combine(cleanDir, file);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         public static string FindRelayBinaryPath()
         {
             // 1. Explicit user-configured path
-            string custom = (CollabSettings.LocalRelayBinaryPath ?? "").Trim();
-            if (!string.IsNullOrEmpty(custom) && File.Exists(custom))
+            string custom = (CollabSettings.LocalRelayBinaryPath ?? "").Trim().Trim('"');
+            if (SafeFileExists(custom))
                 return custom;
 
             string osName = GetExpectedBinaryFileName();
@@ -126,26 +155,29 @@ namespace VRCCollab.Editor.Network
             catch { }
 
             // 3. User cache directory (populated by 1-click GitHub download)
-            string cacheDir = GetUserBinaryCacheDir();
-            candidates.Add(Path.Combine(cacheDir, osName));
-            candidates.Add(Path.Combine(cacheDir, genericName));
+            try
+            {
+                string cacheDir = GetUserBinaryCacheDir();
+                candidates.Add(SafeCombine(cacheDir, osName));
+                candidates.Add(SafeCombine(cacheDir, genericName));
+            }
+            catch { }
 
             for (int i = 0; i < candidates.Count; i++)
             {
-                if (!string.IsNullOrEmpty(candidates[i]) && File.Exists(candidates[i]))
+                if (SafeFileExists(candidates[i]))
                     return candidates[i];
             }
 
-            // 4. Search system PATH
+            // 4. Search system PATH (strip quotes & ignore malformed Windows PATH entries)
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             string[] pathDirs = pathEnv.Split(Path.PathSeparator);
             for (int i = 0; i < pathDirs.Length; i++)
             {
-                if (string.IsNullOrWhiteSpace(pathDirs[i])) continue;
-                string p1 = Path.Combine(pathDirs[i], genericName);
-                if (File.Exists(p1)) return p1;
-                string p2 = Path.Combine(pathDirs[i], osName);
-                if (File.Exists(p2)) return p2;
+                string p1 = SafeCombine(pathDirs[i], genericName);
+                if (SafeFileExists(p1)) return p1;
+                string p2 = SafeCombine(pathDirs[i], osName);
+                if (SafeFileExists(p2)) return p2;
             }
 
             return "";

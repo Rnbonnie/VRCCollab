@@ -120,20 +120,32 @@ namespace VRCCollab.Editor.Sync
             fullPath = "";
             if (!IsAllowedAssetPath(assetPath, out _)) return false;
 
-            string normalized = NormalizeAssetPath(assetPath);
-            string subPath = normalized.Substring("Assets/".Length);
-            string assetsRoot = Path.GetFullPath(Application.dataPath);
-            string candidate = Path.GetFullPath(Path.Combine(assetsRoot, subPath));
+            try
+            {
+                string normalized = NormalizeAssetPath(assetPath);
+                string subPath = normalized.Substring("Assets/".Length);
+                string assetsRoot = Path.GetFullPath(Application.dataPath);
+                string candidate = Path.GetFullPath(Path.Combine(assetsRoot, subPath));
 
-            string rootWithSep = assetsRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
-                ? assetsRoot
-                : assetsRoot + Path.DirectorySeparatorChar;
+                string rootWithSep = assetsRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                    ? assetsRoot
+                    : assetsRoot + Path.DirectorySeparatorChar;
 
-            if (!candidate.StartsWith(rootWithSep, StringComparison.Ordinal))
+                var comparison = Application.platform == RuntimePlatform.WindowsEditor
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+                if (!candidate.StartsWith(rootWithSep, comparison))
+                    return false;
+
+                fullPath = candidate;
+                return true;
+            }
+            catch
+            {
+                fullPath = "";
                 return false;
-
-            fullPath = candidate;
-            return true;
+            }
         }
 
         public static bool IsValidSha256(string sha)
