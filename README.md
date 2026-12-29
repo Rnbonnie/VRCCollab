@@ -28,9 +28,10 @@ Real-time collaborative Unity Editor plugin for VRChat avatar creation (`Unity 2
 
 ### 1. Run the Go Relay Server (via Nix)
 
-For local + LAN (e.g. connecting from a laptop on the same network):
+For local + LAN (e.g. connecting from another device on the same network):
 ```bash
-cd /home/rnoobb/VRCnoobb/VRCCollab
+git clone https://github.com/Rnbonnie/VRCCollab.git
+cd VRCCollab
 nix-shell --run "cd server && go build -o bin/vrccollab-relay ./cmd/vrccollab-relay"
 ./server/bin/vrccollab-relay -addr 0.0.0.0:8765
 ```
@@ -38,7 +39,7 @@ Check health: `curl http://127.0.0.1:8765/healthz`
 
 ### 2. Install the Plugin into Unity `2022.3.22f1`
 
-#### Option A — Directly from Git (recommended for another PC / laptop!)
+#### Option A — Directly from Git (recommended)
 1. Open **Window → Package Manager → `+` → Add package from git URL...**
 2. Paste:
    ```
@@ -49,11 +50,11 @@ Or add directly to `Packages/manifest.json` under `"dependencies"`:
 ```json
 "com.vrcnoobb.vrccollab": "https://github.com/Rnbonnie/VRCCollab.git?path=/Packages/com.vrcnoobb.vrccollab"
 ```
-To update later on the laptop: click **Update** on `VRCCollab` in Package Manager (or remove its lock entry in `Packages/packages-lock.json`).
+To update later: click **Update** on `VRCCollab` in Package Manager (or remove its lock entry in `Packages/packages-lock.json`).
 
-#### Option B — Local disk (for development on the same machine)
+#### Option B — Local disk (for local development)
 1. **Window → Package Manager → `+` → Add package from disk...**
-2. Select `/home/rnoobb/VRCnoobb/VRCCollab/Packages/com.vrcnoobb.vrccollab/package.json`
+2. Select `./Packages/com.vrcnoobb.vrccollab/package.json` inside your cloned `VRCCollab` directory.
 
 ### 3. Collaborate Across Devices
 

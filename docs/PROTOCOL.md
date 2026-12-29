@@ -80,7 +80,7 @@ Design constraint: Every message MUST deserialize natively with both Go `encodin
   "role": "host",
   "online": true,
   "unityVersion": "2022.3.22f1",
-  "projectName": "aria_zzz"
+  "projectName": "MyAvatar"
 }
 ```
 
@@ -90,7 +90,7 @@ Design constraint: Every message MUST deserialize natively with both Go `encodin
   "displayName": "Alice",
   "color": "#4EA1FF",
   "unityVersion": "2022.3.22f1",
-  "projectName": "aria_zzz"
+  "projectName": "MyAvatar"
 }
 ```
 
@@ -113,7 +113,7 @@ Design constraint: Every message MUST deserialize natively with both Go `encodin
   "displayName": "Bob",
   "color": "#FF6B6B",
   "unityVersion": "2022.3.22f1",
-  "projectName": "aria_zzz"
+  "projectName": "MyAvatar"
 }
 ```
 
@@ -433,7 +433,7 @@ Note: Relay does not interpret `data`; maximum WebSocket frame size should be at
 ```json
 {
   "manifestId": "mf_abc123",
-  "scopeLabel": "Active Scene (aria_zzz)",
+  "scopeLabel": "Active Scene (MyAvatar)",
   "chunkIndex": 0,
   "totalChunks": 1,
   "entries": [ ]
