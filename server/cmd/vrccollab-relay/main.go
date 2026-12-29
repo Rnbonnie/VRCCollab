@@ -1,0 +1,59 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/vrcnoobb/vrccollab/server/internal/room"
+	"github.com/vrcnoobb/vrccollab/server/internal/ws"
+)
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	cfg := room.DefaultConfig()
+	addr := flag.String("addr", ":8765", "HTTP listen address")
+	flag.DurationVar(&cfg.Grace, "grace", cfg.Grace, "disconnect grace period")
+	flag.IntVar(&cfg.History, "history", cfg.History, "mutations retained per room")
+	flag.IntVar(&cfg.MaxPeers, "max-peers", cfg.MaxPeers, "peer slots per room, including host")
+	flag.IntVar(&cfg.MaxRooms, "max-rooms", cfg.MaxRooms, "maximum concurrent rooms")
+	flag.Parse()
+	if !cfg.Valid() {
+		slog.Error("grace must be nonnegative and all capacities must be positive")
+		os.Exit(2)
+	}
+	if err := run(*addr, cfg); err != nil {
+		slog.Error("relay stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(addr string, cfg room.Config) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	handler := ws.New(cfg)
+	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	result := make(chan error, 1)
+	go func() { result <- server.ListenAndServe() }()
+	slog.Info("relay starting", "addr", addr, "grace", cfg.Grace, "history", cfg.History,
+		"max_peers", cfg.MaxPeers, "max_rooms", cfg.MaxRooms)
+	var serveErr error
+	select {
+	case <-ctx.Done():
+		stop()
+	case serveErr = <-result:
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		}
+	}
+	slog.Info("relay shutting down")
+	deadline, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return errors.Join(serveErr, server.Shutdown(deadline), handler.Shutdown(deadline))
+}

@@ -1,0 +1,13 @@
+.gopath/
+.gocache/
+server/bin/
+*.exe
+*.bin
+.DS_Store
+Library/
+Temp/
+Obj/
+Logs/
+UserSettings/
+*.csproj
+*.sln
