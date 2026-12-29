@@ -399,12 +399,14 @@ namespace VRCCollab.Editor.Protocol
                 case "Float":
                     return Mathf.Approximately(floatVal, other.floatVal);
                 case "Int":
+                case "LayerMask":
                 case "Enum":
                 case "ArraySize":
                     return intVal == other.intVal;
                 case "Bool":
                     return boolVal == other.boolVal;
                 case "String":
+                case "ManagedRef":
                     return strVal == other.strVal;
                 case "Color":
                 case "Vector4":
@@ -680,11 +682,13 @@ namespace VRCCollab.Editor.Protocol
 
     public static class ProtoMath
     {
-        public static float[] ToArray(Vector2 v) => new[] { v.x, v.y };
-        public static float[] ToArray(Vector3 v) => new[] { v.x, v.y, v.z };
-        public static float[] ToArray(Vector4 v) => new[] { v.x, v.y, v.z, v.w };
-        public static float[] ToArray(Quaternion q) => new[] { q.x, q.y, q.z, q.w };
-        public static float[] ToArray(Color c) => new[] { c.r, c.g, c.b, c.a };
+        public static float Safe(float f) => (float.IsNaN(f) || float.IsInfinity(f)) ? 0f : f;
+
+        public static float[] ToArray(Vector2 v) => new[] { Safe(v.x), Safe(v.y) };
+        public static float[] ToArray(Vector3 v) => new[] { Safe(v.x), Safe(v.y), Safe(v.z) };
+        public static float[] ToArray(Vector4 v) => new[] { Safe(v.x), Safe(v.y), Safe(v.z), Safe(v.w) };
+        public static float[] ToArray(Quaternion q) => new[] { Safe(q.x), Safe(q.y), Safe(q.z), Safe(q.w) };
+        public static float[] ToArray(Color c) => new[] { Safe(c.r), Safe(c.g), Safe(c.b), Safe(c.a) };
 
         public static Vector2 ToVector2(float[] a)
         {

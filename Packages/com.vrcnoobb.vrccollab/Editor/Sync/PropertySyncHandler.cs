@@ -205,6 +205,8 @@ namespace VRCCollab.Editor.Sync
             }
         }
 
+        private static readonly Dictionary<string, Type> ManagedRefTypeCache = new Dictionary<string, Type>(StringComparer.Ordinal);
+
         public void ApplyPropertiesToObject(UnityEngine.Object targetObj, List<PropertyValueDto> props)
         {
             if (targetObj == null || props == null || props.Count == 0) return;
@@ -216,20 +218,94 @@ namespace VRCCollab.Editor.Sync
 
                 bool anyApplied = false;
 
-                // Pass 1: apply ArraySize changes first so child array element paths exist!
+                // Pass 1: apply structural changes (ManagedReference polymorphic types & ArraySize)
+                // ordered from shallowest to deepest path so nested [SerializeReference] trees (e.g. VRCFury) materialize properly!
+                List<PropertyValueDto> structural = null;
                 for (int i = 0; i < props.Count; i++)
                 {
                     var dto = props[i];
-                    if (dto.valueType != "ArraySize") continue;
-                    var sp = so.FindProperty(dto.path);
-                    if (sp != null && sp.propertyType == SerializedPropertyType.ArraySize)
+                    if (dto == null) continue;
+                    if (dto.valueType == "ArraySize" || dto.valueType == "ManagedRef")
                     {
-                        int desired = Mathf.Max(0, dto.intVal);
-                        if (sp.intValue != desired)
+                        if (structural == null) structural = new List<PropertyValueDto>(8);
+                        structural.Add(dto);
+                    }
+                }
+
+                if (structural != null)
+                {
+                    if (structural.Count > 1)
+                    {
+                        structural.Sort((a, b) =>
                         {
-                            sp.intValue = desired;
-                            anyApplied = true;
+                            int da = CountDots(a.path);
+                            int db = CountDots(b.path);
+                            if (da != db) return da.CompareTo(db);
+                            // At equal depth (e.g. foo.Array.size vs foo.Array.data[0]), ArraySize must run before ManagedRef!
+                            int ka = a.valueType == "ArraySize" ? 0 : 1;
+                            int kb = b.valueType == "ArraySize" ? 0 : 1;
+                            if (ka != kb) return ka.CompareTo(kb);
+                            return string.Compare(a.path, b.path, StringComparison.Ordinal);
+                        });
+                    }
+
+                    bool dirtyStructureSinceUpdate = false;
+                    for (int i = 0; i < structural.Count; i++)
+                    {
+                        var dto = structural[i];
+                        var sp = so.FindProperty(dto.path);
+                        if (sp == null && dirtyStructureSinceUpdate)
+                        {
+                            so.ApplyModifiedPropertiesWithoutUndo();
+                            so.Update();
+                            dirtyStructureSinceUpdate = false;
+                            sp = so.FindProperty(dto.path);
                         }
+                        if (sp == null) continue;
+
+                        if (dto.valueType == "ArraySize" && sp.propertyType == SerializedPropertyType.ArraySize)
+                        {
+                            int desired = Mathf.Max(0, dto.intVal);
+                            if (sp.intValue != desired)
+                            {
+                                sp.intValue = desired;
+                                anyApplied = true;
+                                dirtyStructureSinceUpdate = true;
+                            }
+                        }
+                        else if (dto.valueType == "ManagedRef" && sp.propertyType == SerializedPropertyType.ManagedReference)
+                        {
+                            string currentType = sp.managedReferenceFullTypename ?? "";
+                            string desiredType = dto.strVal ?? "";
+                            if (!string.Equals(currentType, desiredType, StringComparison.Ordinal))
+                            {
+                                if (string.IsNullOrEmpty(desiredType))
+                                {
+                                    sp.managedReferenceValue = null;
+                                    anyApplied = true;
+                                    dirtyStructureSinceUpdate = true;
+                                }
+                                else
+                                {
+                                    object inst = CreateManagedReferenceInstance(desiredType);
+                                    if (inst != null)
+                                    {
+                                        sp.managedReferenceValue = inst;
+                                        anyApplied = true;
+                                        // Flush immediately so nested ArraySize / ManagedRef children become discoverable!
+                                        so.ApplyModifiedPropertiesWithoutUndo();
+                                        so.Update();
+                                        dirtyStructureSinceUpdate = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (dirtyStructureSinceUpdate)
+                    {
+                        so.ApplyModifiedPropertiesWithoutUndo();
+                        so.Update();
                     }
                 }
 
@@ -240,7 +316,7 @@ namespace VRCCollab.Editor.Sync
                     for (int i = 0; i < props.Count; i++)
                     {
                         var dto = props[i];
-                        if (dto.valueType == "ArraySize") continue;
+                        if (dto == null || dto.valueType == "ArraySize" || dto.valueType == "ManagedRef") continue;
                         var sp = so.FindProperty(dto.path);
                         if (sp == null) continue;
 
@@ -252,12 +328,12 @@ namespace VRCCollab.Editor.Sync
                 }
                 else
                 {
-                    // Single O(N) linear iterator pass for large scene snapshots (e.g. ParticleSystem, SMR, PhysBone)
+                    // Single O(N) linear iterator pass for large scene snapshots (e.g. ParticleSystem, SMR, PhysBone, VRCFury)
                     var lookup = new Dictionary<string, PropertyValueDto>(props.Count, StringComparer.Ordinal);
                     for (int i = 0; i < props.Count; i++)
                     {
                         var dto = props[i];
-                        if (dto != null && dto.valueType != "ArraySize" && !string.IsNullOrEmpty(dto.path))
+                        if (dto != null && dto.valueType != "ArraySize" && dto.valueType != "ManagedRef" && !string.IsNullOrEmpty(dto.path))
                             lookup[dto.path] = dto;
                     }
 
@@ -285,6 +361,9 @@ namespace VRCCollab.Editor.Sync
                                 continue;
                             }
 
+                            bool canHaveChildren = iter.propertyType == SerializedPropertyType.Generic
+                                || (iter.propertyType == SerializedPropertyType.ManagedReference && !string.IsNullOrEmpty(iter.managedReferenceFullTypename));
+
                             if (lookup.TryGetValue(path, out var dto))
                             {
                                 remaining--;
@@ -292,10 +371,10 @@ namespace VRCCollab.Editor.Sync
                                 {
                                     anyApplied = true;
                                 }
-                                if (iter.propertyType != SerializedPropertyType.Generic)
+                                if (!canHaveChildren)
                                     enterChildren = false;
                             }
-                            else if (iter.propertyType != SerializedPropertyType.Generic)
+                            else if (!canHaveChildren)
                             {
                                 enterChildren = false;
                             }
@@ -312,6 +391,76 @@ namespace VRCCollab.Editor.Sync
                     }
                     EditorUtility.SetDirty(targetObj);
                     SceneView.RepaintAll();
+                }
+            }
+        }
+
+        private static int CountDots(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            int n = 0;
+            for (int i = 0; i < s.Length; i++)
+                if (s[i] == '.') n++;
+            return n;
+        }
+
+        private static Type ResolveManagedReferenceType(string managedRefFullTypename)
+        {
+            if (string.IsNullOrWhiteSpace(managedRefFullTypename)) return null;
+            if (ManagedRefTypeCache.TryGetValue(managedRefFullTypename, out var cached))
+                return cached;
+
+            // Unity format: "<AssemblyName> <Namespace.TypeName>" (nested types use '/')
+            int space = managedRefFullTypename.IndexOf(' ');
+            string asmName = space > 0 ? managedRefFullTypename.Substring(0, space).Trim() : "";
+            string typeName = (space > 0 ? managedRefFullTypename.Substring(space + 1).Trim() : managedRefFullTypename.Trim()).Replace('/', '+');
+
+            Type resolved = null;
+            if (!string.IsNullOrEmpty(asmName))
+            {
+                resolved = Type.GetType($"{typeName}, {asmName}", false);
+            }
+            if (resolved == null)
+            {
+                var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < assemblies.Length; i++)
+                {
+                    if (!string.IsNullOrEmpty(asmName) && !string.Equals(assemblies[i].GetName().Name, asmName, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    resolved = assemblies[i].GetType(typeName, false);
+                    if (resolved != null) break;
+                }
+                if (resolved == null)
+                {
+                    for (int i = 0; i < assemblies.Length; i++)
+                    {
+                        resolved = assemblies[i].GetType(typeName, false);
+                        if (resolved != null) break;
+                    }
+                }
+            }
+
+            ManagedRefTypeCache[managedRefFullTypename] = resolved;
+            return resolved;
+        }
+
+        private static object CreateManagedReferenceInstance(string managedRefFullTypename)
+        {
+            var type = ResolveManagedReferenceType(managedRefFullTypename);
+            if (type == null || type.IsAbstract || type.IsInterface) return null;
+            try
+            {
+                return Activator.CreateInstance(type, nonPublic: true);
+            }
+            catch
+            {
+                try
+                {
+                    return System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+                }
+                catch
+                {
+                    return null;
                 }
             }
         }
@@ -374,8 +523,12 @@ namespace VRCCollab.Editor.Sync
                 if (TryReadSerializedProperty(iter, out var dto))
                 {
                     result[path] = dto;
-                    // Leaf types don't need child traversal
-                    if (iter.propertyType != SerializedPropertyType.Generic)
+                    // Recurse into Generic and non-null ManagedReference ([SerializeReference] e.g. VRCFury)
+                    if (iter.propertyType == SerializedPropertyType.ManagedReference)
+                    {
+                        enterChildren = !string.IsNullOrEmpty(dto.strVal);
+                    }
+                    else if (iter.propertyType != SerializedPropertyType.Generic)
                     {
                         enterChildren = false;
                     }
@@ -399,7 +552,7 @@ namespace VRCCollab.Editor.Sync
             switch (sp.propertyType)
             {
                 case SerializedPropertyType.Float:
-                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Float", floatVal = sp.floatValue };
+                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Float", floatVal = ProtoMath.Safe(sp.floatValue) };
                     return true;
                 case SerializedPropertyType.Integer:
                     dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Int", intVal = sp.intValue };
@@ -419,14 +572,17 @@ namespace VRCCollab.Editor.Sync
                 case SerializedPropertyType.ArraySize:
                     dto = new PropertyValueDto { path = sp.propertyPath, valueType = "ArraySize", intVal = sp.intValue };
                     return true;
+                case SerializedPropertyType.ManagedReference:
+                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "ManagedRef", strVal = sp.managedReferenceFullTypename ?? "" };
+                    return true;
                 case SerializedPropertyType.Color:
                     dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Color", vecVal = ProtoMath.ToArray(sp.colorValue) };
                     return true;
                 case SerializedPropertyType.Vector2:
-                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Vector2", vecVal = new[] { sp.vector2Value.x, sp.vector2Value.y, 0f, 0f } };
+                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Vector2", vecVal = new[] { ProtoMath.Safe(sp.vector2Value.x), ProtoMath.Safe(sp.vector2Value.y), 0f, 0f } };
                     return true;
                 case SerializedPropertyType.Vector3:
-                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Vector3", vecVal = new[] { sp.vector3Value.x, sp.vector3Value.y, sp.vector3Value.z, 0f } };
+                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Vector3", vecVal = new[] { ProtoMath.Safe(sp.vector3Value.x), ProtoMath.Safe(sp.vector3Value.y), ProtoMath.Safe(sp.vector3Value.z), 0f } };
                     return true;
                 case SerializedPropertyType.Vector4:
                     dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Vector4", vecVal = ProtoMath.ToArray(sp.vector4Value) };
@@ -436,7 +592,7 @@ namespace VRCCollab.Editor.Sync
                     return true;
                 case SerializedPropertyType.Rect:
                     var r = sp.rectValue;
-                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Rect", vecVal = new[] { r.x, r.y, r.width, r.height } };
+                    dto = new PropertyValueDto { path = sp.propertyPath, valueType = "Rect", vecVal = new[] { ProtoMath.Safe(r.x), ProtoMath.Safe(r.y), ProtoMath.Safe(r.width), ProtoMath.Safe(r.height) } };
                     return true;
                 case SerializedPropertyType.Bounds:
                     var b = sp.boundsValue;
@@ -444,8 +600,8 @@ namespace VRCCollab.Editor.Sync
                     {
                         path = sp.propertyPath,
                         valueType = "Bounds",
-                        vecVal = new[] { b.center.x, b.center.y, b.center.z, 0f },
-                        vecVal2 = new[] { b.extents.x, b.extents.y, b.extents.z, 0f }
+                        vecVal = new[] { ProtoMath.Safe(b.center.x), ProtoMath.Safe(b.center.y), ProtoMath.Safe(b.center.z), 0f },
+                        vecVal2 = new[] { ProtoMath.Safe(b.extents.x), ProtoMath.Safe(b.extents.y), ProtoMath.Safe(b.extents.z), 0f }
                     };
                     return true;
                 case SerializedPropertyType.ObjectReference:

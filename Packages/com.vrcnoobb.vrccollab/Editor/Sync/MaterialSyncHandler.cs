@@ -199,20 +199,33 @@ namespace VRCCollab.Editor.Sync
             }
         }
 
+        private static bool IsUnityBuiltinMaterialPath(string path, string guid)
+        {
+            if (string.Equals(guid, "0000000000000000f000000000000000", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (string.IsNullOrEmpty(path)) return false;
+            return path.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("Library/", StringComparison.OrdinalIgnoreCase);
+        }
+
         public MaterialPatchPayload CaptureFullPatch(Material mat)
         {
             if (mat == null || !EditorUtility.IsPersistent(mat)) return null;
             if (!AssetDatabase.TryGetGUIDAndLocalFileIdentifier(mat, out string guid, out long _) || string.IsNullOrEmpty(guid))
                 return null;
+            string assetPath = AssetDatabase.GetAssetPath(mat);
+            if (IsUnityBuiltinMaterialPath(assetPath, guid))
+                return null;
 
             var snap = CaptureSnapshot(mat);
             _cacheByGuid[guid] = snap;
-            return BuildPatchFromSnapshot(guid, AssetDatabase.GetAssetPath(mat), snap, fullSync: true);
+            return BuildPatchFromSnapshot(guid, assetPath, snap, fullSync: true);
         }
 
         public void ApplyRemotePatch(MaterialPatchPayload patch)
         {
             if (patch == null) return;
+            if (IsUnityBuiltinMaterialPath(patch.assetPath, patch.assetGuid)) return;
 
             Material mat = ResolveMaterial(patch.assetGuid, patch.assetPath);
             if (mat == null)
