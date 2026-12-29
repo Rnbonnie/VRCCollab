@@ -28,9 +28,17 @@ namespace VRCCollab.Editor.Sync
         public string PreviewNames;
     }
 
+    public sealed class VpmInstallTarget
+    {
+        public string PackageId;
+        public string DesiredVersion;
+        public string Reason;
+    }
+
     /// <summary>
     /// Reads local VPM (Packages/vpm-manifest.json) + detected VRChat shaders (lilToon, Poiyomi)
-    /// and compares against remote collaborators' manifests to surface missing SDKs/shaders immediately.
+    /// and compares against remote collaborators' manifests to surface missing SDKs/shaders immediately
+    /// and provide exact install targets for VpmAutoInstaller.
     /// </summary>
     public sealed class VpmCompatibilityChecker
     {
@@ -52,10 +60,14 @@ namespace VRCCollab.Editor.Sync
         private readonly Dictionary<string, string> _peerLabels = new Dictionary<string, string>();
         private readonly List<VpmCompatibilityIssue> _issues = new List<VpmCompatibilityIssue>();
         private readonly List<PeerMissingSummary> _peerMissingSummaries = new List<PeerMissingSummary>();
+        private readonly List<VpmInstallTarget> _missingInstallTargets = new List<VpmInstallTarget>();
+        private readonly List<string> _remoteRepoUrls = new List<string>();
 
         public VpmManifestPayload LocalManifest { get; private set; }
         public IReadOnlyList<VpmCompatibilityIssue> Issues => _issues;
         public IReadOnlyList<PeerMissingSummary> PeerMissingSummaries => _peerMissingSummaries;
+        public IReadOnlyList<VpmInstallTarget> MissingInstallTargets => _missingInstallTargets;
+        public IReadOnlyList<string> RemoteRepoUrls => _remoteRepoUrls;
         public bool HasCheckedRemote => _remoteManifests.Count > 0;
 
         public void Clear()
@@ -64,6 +76,8 @@ namespace VRCCollab.Editor.Sync
             _peerLabels.Clear();
             _issues.Clear();
             _peerMissingSummaries.Clear();
+            _missingInstallTargets.Clear();
+            _remoteRepoUrls.Clear();
         }
 
         public void RemovePeer(string peerId)
@@ -74,6 +88,19 @@ namespace VRCCollab.Editor.Sync
             {
                 RecomputeIssues();
             }
+        }
+
+        public string GetMissingInstallSignature()
+        {
+            if (_missingInstallTargets.Count == 0) return "";
+            var parts = new List<string>(_missingInstallTargets.Count);
+            for (int i = 0; i < _missingInstallTargets.Count; i++)
+            {
+                var t = _missingInstallTargets[i];
+                parts.Add($"{t.PackageId}@{t.DesiredVersion}");
+            }
+            parts.Sort(StringComparer.OrdinalIgnoreCase);
+            return string.Join("|", parts);
         }
 
         public VpmManifestPayload CollectLocalManifest(string peerId)
@@ -140,8 +167,73 @@ namespace VRCCollab.Editor.Sync
                 }
             }
 
+            // 4. Share safe HTTPS VPM repo URLs configured in local VCC / ALCOM settings.json
+            CollectLocalVccRepoUrls(manifest.vpmRepoUrls);
+
             LocalManifest = manifest;
+            if (_remoteManifests.Count > 0)
+            {
+                RecomputeIssues();
+            }
             return manifest;
+        }
+
+        public static void CollectLocalVccRepoUrls(List<string> target)
+        {
+            if (target == null) return;
+            var seen = new HashSet<string>(target, StringComparer.OrdinalIgnoreCase);
+
+            var candidates = new List<string>();
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localAppData))
+                    candidates.Add(Path.Combine(localAppData, "VRChatCreatorCompanion", "settings.json"));
+            }
+            catch { }
+
+            try
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(home))
+                {
+                    candidates.Add(Path.Combine(home, ".local", "share", "VRChatCreatorCompanion", "settings.json"));
+                    candidates.Add(Path.Combine(home, "Library", "Application Support", "VRChatCreatorCompanion", "settings.json"));
+                }
+            }
+            catch { }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string path = candidates[i];
+                try
+                {
+                    if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
+                    string text = File.ReadAllText(path);
+                    var root = MiniJson.DeserializeObject(text);
+                    if (root == null) continue;
+                    if (!root.TryGetValue("userRepos", out object reposObj) || !(reposObj is List<object> reposList))
+                        continue;
+
+                    for (int r = 0; r < reposList.Count && target.Count < 64; r++)
+                    {
+                        if (!(reposList[r] is Dictionary<string, object> repoDict)) continue;
+                        if (!repoDict.TryGetValue("url", out object urlObj) || !(urlObj is string rawUrl)) continue;
+                        string url = rawUrl.Trim();
+                        if (!IsSafeHttpsUrl(url)) continue;
+                        if (seen.Add(url))
+                            target.Add(url);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public static bool IsSafeHttpsUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+            return string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(uri.Host);
         }
 
         public void OnRemoteManifest(VpmManifestPayload remote, string fallbackPeerId, string peerName, bool isRemoteHost)
@@ -160,6 +252,8 @@ namespace VRCCollab.Editor.Sync
         {
             _issues.Clear();
             _peerMissingSummaries.Clear();
+            _missingInstallTargets.Clear();
+            _remoteRepoUrls.Clear();
             if (LocalManifest == null || _remoteManifests.Count == 0) return;
 
             var localPkgs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -169,11 +263,23 @@ namespace VRCCollab.Editor.Sync
                     localPkgs[p.name] = p.version ?? "";
             }
             var localShaders = new HashSet<string>(LocalManifest.detectedShaders ?? new List<string>(), StringComparer.Ordinal);
+            var installTargetMap = new Dictionary<string, VpmInstallTarget>(StringComparer.OrdinalIgnoreCase);
+            var remoteRepoSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var kv in _remoteManifests)
             {
                 var remote = kv.Value;
                 string who = _peerLabels.TryGetValue(kv.Key, out var lbl) ? lbl : kv.Key;
+
+                if (remote.vpmRepoUrls != null)
+                {
+                    for (int u = 0; u < remote.vpmRepoUrls.Count; u++)
+                    {
+                        string url = (remote.vpmRepoUrls[u] ?? "").Trim();
+                        if (IsSafeHttpsUrl(url) && remoteRepoSet.Add(url))
+                            _remoteRepoUrls.Add(url);
+                    }
+                }
 
                 var remotePkgs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 if (remote.packages != null)
@@ -206,8 +312,18 @@ namespace VRCCollab.Editor.Sync
                         {
                             Severity = critical ? VpmIssueSeverity.Error : VpmIssueSeverity.Warning,
                             Title = $"Missing VPM package: {rp.Key}",
-                            Detail = $"{who} has v{rp.Value}. Install via VCC/ALCOM to avoid missing scripts or pink materials."
+                            Detail = $"{who} has v{rp.Value}. Auto-install or install via VCC/ALCOM to avoid missing scripts or pink materials."
                         });
+
+                        if (!rp.Key.StartsWith("com.unity.", StringComparison.OrdinalIgnoreCase) && !installTargetMap.ContainsKey(rp.Key))
+                        {
+                            installTargetMap[rp.Key] = new VpmInstallTarget
+                            {
+                                PackageId = rp.Key,
+                                DesiredVersion = rp.Value ?? "",
+                                Reason = $"{who} has v{rp.Value}"
+                            };
+                        }
                     }
                     else if (!string.IsNullOrEmpty(rp.Value) && !string.IsNullOrEmpty(localVer) && localVer != rp.Value)
                     {
@@ -235,6 +351,20 @@ namespace VRCCollab.Editor.Sync
                             Title = $"Missing shader: {s}",
                             Detail = "Materials using this shader will appear pink until installed."
                         });
+
+                        // Map well-known shaders to their official VPM packages if the host installed them in Assets/
+                        string mappedPkg = MapShaderToVpmPackage(s);
+                        if (!string.IsNullOrEmpty(mappedPkg) &&
+                            !localPkgs.ContainsKey(mappedPkg) &&
+                            !installTargetMap.ContainsKey(mappedPkg))
+                        {
+                            installTargetMap[mappedPkg] = new VpmInstallTarget
+                            {
+                                PackageId = mappedPkg,
+                                DesiredVersion = "",
+                                Reason = $"Required for missing shader '{s}'"
+                            };
+                        }
                     }
                 }
 
@@ -276,6 +406,22 @@ namespace VRCCollab.Editor.Sync
                     });
                 }
             }
+
+            foreach (var t in installTargetMap.Values)
+            {
+                _missingInstallTargets.Add(t);
+            }
+            _missingInstallTargets.Sort((a, b) => string.Compare(a.PackageId, b.PackageId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string MapShaderToVpmPackage(string shaderName)
+        {
+            if (string.IsNullOrEmpty(shaderName)) return "";
+            if (shaderName.IndexOf("lilToon", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "jp.lilxyzw.liltoon";
+            if (shaderName.IndexOf("Poiyomi Toon", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "com.poiyomi.toon";
+            return "";
         }
 
         private static bool IsCriticalVrcPackage(string pkgName)

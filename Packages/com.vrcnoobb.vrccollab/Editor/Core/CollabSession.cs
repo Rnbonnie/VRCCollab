@@ -51,6 +51,7 @@ namespace VRCCollab.Editor.Core
         private readonly ScenePresenceOverlay _sceneOverlay;
         private readonly HierarchyPresenceGui _hierarchyGui;
         private readonly VpmCompatibilityChecker _vpmChecker;
+        private readonly VpmAutoInstaller _vpmInstaller;
         private readonly AssetSyncHandler _assetSync;
         private readonly LocalRelayServerManager _localRelay;
 
@@ -89,6 +90,7 @@ namespace VRCCollab.Editor.Core
         public SoftLockManager SoftLocks => _softLocks;
         public NetIdRegistry Registry => _registry;
         public VpmCompatibilityChecker VpmChecker => _vpmChecker;
+        public VpmAutoInstaller VpmInstaller => _vpmInstaller;
         public AssetSyncHandler AssetSync => _assetSync;
         public LocalRelayServerManager LocalRelay => _localRelay;
 
@@ -114,6 +116,7 @@ namespace VRCCollab.Editor.Core
             _sceneOverlay = new ScenePresenceOverlay(_presenceTracker, _registry, _softLocks);
             _hierarchyGui = new HierarchyPresenceGui(_presenceTracker, _softLocks);
             _vpmChecker = new VpmCompatibilityChecker();
+            _vpmInstaller = new VpmAutoInstaller(AddLog, NotifyChanged);
             _assetSync = new AssetSyncHandler(
                 SendRouted,
                 SendMutation,
@@ -439,6 +442,34 @@ namespace VRCCollab.Editor.Core
             NotifyChanged();
         }
 
+        public void InstallMissingVpmPackagesNow()
+        {
+            if (_vpmInstaller.IsInstalling) return;
+            if (_vpmChecker.MissingInstallTargets.Count == 0)
+            {
+                AddLog("[VPM] No missing VPM packages to install.");
+                return;
+            }
+
+            CollabSettings.LastAutoInstallSignature = $"{RoomId}:{_vpmChecker.GetMissingInstallSignature()}";
+            _vpmInstaller.InstallMissingPackages(
+                _vpmChecker.MissingInstallTargets,
+                _vpmChecker.RemoteRepoUrls,
+                onFinishedOnMainThread: (installed, failed) =>
+                {
+                    if (installed == 0 && IsConnected)
+                    {
+                        SendLocalVpmManifest("");
+                    }
+                    NotifyChanged();
+                });
+        }
+
+        public void CancelVpmInstall()
+        {
+            _vpmInstaller.Cancel();
+        }
+
         private void OnBeforeAssemblyReload()
         {
             if (Status == SessionStatus.Connected || Status == SessionStatus.Reconnecting)
@@ -451,6 +482,7 @@ namespace VRCCollab.Editor.Core
             // Close socket cleanly without sending leave_room so relay triggers the 60s Domain Reload grace period!
             // NOTE: Do NOT call _localRelay.StopServer() here — the sidecar stays alive across Domain Reloads!
             _localRelay.Dispose();
+            _vpmInstaller.Dispose();
             _assetSync.Dispose();
             _ws.Dispose();
         }
@@ -461,6 +493,7 @@ namespace VRCCollab.Editor.Core
             if (_localRelay.IsRunning)
                 _localRelay.StopServer();
             _localRelay.Dispose();
+            _vpmInstaller.Dispose();
             _assetSync.Dispose();
             _ws.Dispose();
         }
@@ -511,6 +544,7 @@ namespace VRCCollab.Editor.Core
         {
             _ws.PumpMainThread();
             _assetSync.PumpMainThread();
+            _vpmInstaller.PumpMainThread();
             _localRelay.PumpMainThread();
 
             double now = EditorApplication.timeSinceStartup;
@@ -794,6 +828,25 @@ namespace VRCCollab.Editor.Core
                 {
                     var err = JsonUtility.FromJson<ErrorPayload>(env.payload);
                     string msg = err != null ? $"{err.code}: {err.message}" : "Unknown error";
+
+                    // If resume grace period expired while Unity was compiling newly installed VPM packages, seamlessly rejoin the room!
+                    if (err != null && err.code == "invalid_resume" &&
+                        CollabSettings.PendingResyncAfterVpmInstall &&
+                        CollabSettings.SessionRole != "host" &&
+                        !string.IsNullOrEmpty(CollabSettings.SessionRoomId))
+                    {
+                        string rejoinRoom = CollabSettings.SessionRoomId;
+                        string rejoinUrl = !string.IsNullOrEmpty(CollabSettings.SessionServerUrl)
+                            ? CollabSettings.SessionServerUrl
+                            : CollabSettings.ServerUrl;
+                        CollabSettings.PendingResyncAfterVpmInstall = false;
+                        Disconnect(sendLeave: false);
+                        CollabSettings.ServerUrl = rejoinUrl;
+                        AddLog($"[VPM] Rejoining room {rejoinRoom} after package compilation...");
+                        JoinRoom(rejoinRoom);
+                        break;
+                    }
+
                     LastError = msg;
                     AddLog($"Server error: {msg}");
                     if (err != null && (err.code == "invalid_resume" || err.code == "host_timeout" ||
@@ -829,6 +882,18 @@ namespace VRCCollab.Editor.Core
                     if (_vpmChecker.Issues.Count > 0)
                     {
                         AddLog($"[VPM] Detected {_vpmChecker.Issues.Count} package/shader compatibility notice(s) with {peerName}.");
+                        if (!IsHost &&
+                            CollabSettings.AutoInstallMissingVpmPackages &&
+                            !_vpmInstaller.IsInstalling &&
+                            _vpmChecker.MissingInstallTargets.Count > 0)
+                        {
+                            string sig = $"{RoomId}:{_vpmChecker.GetMissingInstallSignature()}";
+                            if (!string.Equals(sig, CollabSettings.LastAutoInstallSignature, StringComparison.Ordinal))
+                            {
+                                AddLog($"[VPM] Auto-installing {_vpmChecker.MissingInstallTargets.Count} missing VPM package(s)/shader(s)...");
+                                InstallMissingVpmPackagesNow();
+                            }
+                        }
                     }
                     else
                     {
@@ -926,6 +991,7 @@ namespace VRCCollab.Editor.Core
             LastSeq = p.currentSeq;
             Status = SessionStatus.Connected;
             _pendingAction = PendingAction.None;
+            CollabSettings.PendingResyncAfterVpmInstall = false;
 
             SyncPeerList(p.peers);
             PersistSession(p.resumeToken);
@@ -959,9 +1025,15 @@ namespace VRCCollab.Editor.Core
             _softLocks.OnSelectionChanged(PeerId, CanEdit);
             AddLog($"Session resumed ({Role}/{MyPermission}) in {RoomId}. Replaying {p.replayedCount} missed ops.");
 
-            if (p.needSnapshot && !IsHost)
+            bool resyncAfterVpm = CollabSettings.PendingResyncAfterVpmInstall;
+            if (resyncAfterVpm)
+                CollabSettings.PendingResyncAfterVpmInstall = false;
+
+            if ((p.needSnapshot || resyncAfterVpm) && !IsHost)
             {
-                AddLog("History buffer wrapped — requesting fresh snapshot from Host.");
+                AddLog(resyncAfterVpm
+                    ? "[VPM] New packages & shaders compiled — requesting fresh scene snapshot..."
+                    : "History buffer wrapped — requesting fresh snapshot from Host.");
                 RequestSnapshotFromHost();
             }
             NotifyChanged();

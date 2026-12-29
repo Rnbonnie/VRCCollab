@@ -592,6 +592,7 @@ namespace VRCCollab.Editor.Protocol
         public string unityVersion = "";
         public List<VpmPackageDto> packages = new List<VpmPackageDto>();
         public List<string> detectedShaders = new List<string>();
+        public List<string> vpmRepoUrls = new List<string>();
     }
 
     [Serializable]

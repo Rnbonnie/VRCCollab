@@ -241,6 +241,24 @@ namespace VRCCollab.Editor.Core
             set => SessionState.SetString(SessionPrefix + "LastSeq", value.ToString());
         }
 
+        public static bool AutoInstallMissingVpmPackages
+        {
+            get => EditorPrefs.GetBool(PrefPrefix + "AutoInstallMissingVpmPackages", true);
+            set => EditorPrefs.SetBool(PrefPrefix + "AutoInstallMissingVpmPackages", value);
+        }
+
+        public static bool PendingResyncAfterVpmInstall
+        {
+            get => SessionState.GetBool(SessionPrefix + "PendingResyncAfterVpmInstall", false);
+            set => SessionState.SetBool(SessionPrefix + "PendingResyncAfterVpmInstall", value);
+        }
+
+        public static string LastAutoInstallSignature
+        {
+            get => SessionState.GetString(SessionPrefix + "LastAutoInstallSignature", "");
+            set => SessionState.SetString(SessionPrefix + "LastAutoInstallSignature", value ?? "");
+        }
+
         public static string SessionNetIdMapJson
         {
             get => SessionState.GetString(SessionPrefix + "NetIdMap", "");
@@ -259,6 +277,8 @@ namespace VRCCollab.Editor.Core
             SessionHostPeerId = "";
             SessionLastSeq = 0;
             SessionNetIdMapJson = "";
+            PendingResyncAfterVpmInstall = false;
+            LastAutoInstallSignature = "";
         }
     }
 }

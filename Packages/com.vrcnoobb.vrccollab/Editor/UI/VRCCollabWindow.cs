@@ -516,12 +516,15 @@ namespace VRCCollab.Editor.UI
         private void DrawVpmCompatibilityPanel(CollabSession session)
         {
             var checker = session.VpmChecker;
-            if (checker == null || !checker.HasCheckedRemote) return;
+            var installer = session.VpmInstaller;
+            bool isInstalling = installer != null && installer.IsInstalling;
+            if ((checker == null || !checker.HasCheckedRemote) && !isInstalling) return;
 
-            bool hasLocalIssues = checker.Issues.Count > 0;
-            bool hasPeerMissing = checker.PeerMissingSummaries.Count > 0;
+            bool hasLocalIssues = checker != null && checker.Issues.Count > 0;
+            bool hasPeerMissing = checker != null && checker.PeerMissingSummaries.Count > 0;
+            bool hasInstallTargets = checker != null && checker.MissingInstallTargets.Count > 0;
 
-            if (!hasLocalIssues && !hasPeerMissing)
+            if (!hasLocalIssues && !hasPeerMissing && !isInstalling)
             {
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                 var prev = GUI.contentColor;
@@ -534,6 +537,48 @@ namespace VRCCollab.Editor.UI
             }
 
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+
+            // Live VPM Auto-Installer progress bar
+            if (isInstalling)
+            {
+                GUILayout.Label("Installing Missing VPM Packages & Shaders...", EditorStyles.boldLabel);
+                var rect = EditorGUILayout.GetControlRect(false, 20f);
+                EditorGUI.ProgressBar(rect, installer.Progress, string.IsNullOrEmpty(installer.StatusText) ? "Installing..." : installer.StatusText);
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Label("Packages download from official & Host VPM repos (SHA-256 verified).", EditorStyles.miniLabel);
+                if (GUILayout.Button("Cancel", EditorStyles.miniButton, GUILayout.Width(60)))
+                {
+                    session.CancelVpmInstall();
+                }
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.Space(4);
+            }
+            else if (hasInstallTargets)
+            {
+                EditorGUILayout.BeginHorizontal();
+                var bg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.35f, 0.85f, 0.50f);
+                if (GUILayout.Button($"Install Missing Packages & Shaders ({checker.MissingInstallTargets.Count})", GUILayout.Height(24)))
+                {
+                    session.InstallMissingVpmPackagesNow();
+                }
+                GUI.backgroundColor = bg;
+                EditorGUILayout.EndHorizontal();
+
+                CollabSettings.AutoInstallMissingVpmPackages = EditorGUILayout.ToggleLeft(
+                    "Auto-install missing VPM packages & shaders on join",
+                    CollabSettings.AutoInstallMissingVpmPackages);
+                EditorGUILayout.Space(2);
+            }
+
+            if (!isInstalling && installer != null && !string.IsNullOrEmpty(installer.LastSummary))
+            {
+                var msgType = installer.UnresolvedPackages.Count > 0 ? MessageType.Warning : MessageType.Info;
+                string extra = installer.UnresolvedPackages.Count > 0
+                    ? $"\nNot in public VPM repos (install manually if paid/custom): {string.Join(", ", installer.UnresolvedPackages)}"
+                    : "";
+                EditorGUILayout.HelpBox(installer.LastSummary + extra, msgType);
+            }
 
             // Compact peer-missing summaries (so Host immediately knows why a Guest sees pink shaders!)
             if (hasPeerMissing)
@@ -784,6 +829,7 @@ namespace VRCCollab.Editor.UI
             CollabSettings.AutoSoftLockOnSelect = EditorGUILayout.ToggleLeft("Auto Soft-Lock Selected Object / Asset", CollabSettings.AutoSoftLockOnSelect);
             CollabSettings.ShowInspectorLockBanner = EditorGUILayout.ToggleLeft("Show Inspector Lock Warning Banner", CollabSettings.ShowInspectorLockBanner);
             CollabSettings.AutoReconnectOnDomainReload = EditorGUILayout.ToggleLeft("Auto-Resume on Domain Reload", CollabSettings.AutoReconnectOnDomainReload);
+            CollabSettings.AutoInstallMissingVpmPackages = EditorGUILayout.ToggleLeft("Auto-Install Missing VPM Packages & Shaders (Guest)", CollabSettings.AutoInstallMissingVpmPackages);
 
             EditorGUILayout.Space(4);
             float prevLabel = EditorGUIUtility.labelWidth;
